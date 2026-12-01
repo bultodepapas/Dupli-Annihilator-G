@@ -228,38 +228,38 @@ fn scan_into_store<P: ProgressSink, C: CancelCheck>(
         });
 
         scan_tokens(File::open(path)?, cancel, |raw| {
-                tokens_seen += 1;
-                if tokens_seen % 8_192 == 0 {
-                    ensure_not_canceled(cancel)?;
-                }
-                if tokens_seen % 100_000 == 0 {
-                    progress.on_event(ProgressEvent::TokensSeen(tokens_seen));
-                }
+            tokens_seen += 1;
+            if tokens_seen % 8_192 == 0 {
+                ensure_not_canceled(cancel)?;
+            }
+            if tokens_seen % 100_000 == 0 {
+                progress.on_event(ProgressEvent::TokensSeen(tokens_seen));
+            }
 
-                let mut token = raw;
-                if config.trim {
-                    token = token.trim();
+            let mut token = raw;
+            if config.trim {
+                token = token.trim();
+            }
+            if config.drop_empty && token.is_empty() {
+                return Ok(());
+            }
+            if config.should_drop_by_length(token) {
+                filtered += 1;
+                if filtered % 100_000 == 0 {
+                    progress.on_event(ProgressEvent::FilteredByLength(filtered));
                 }
-                if config.drop_empty && token.is_empty() {
-                    return Ok(());
-                }
-                if config.should_drop_by_length(token) {
-                    filtered += 1;
-                    if filtered % 100_000 == 0 {
-                        progress.on_event(ProgressEvent::FilteredByLength(filtered));
-                    }
-                    return Ok(());
-                }
+                return Ok(());
+            }
 
-                if store.insert(token) {
-                    // New unique token — no separate counter here; caller
-                    // derives unique_tokens from result.len() at the end.
-                } else {
-                    duplicates += 1;
-                    if duplicates % 100_000 == 0 {
-                        progress.on_event(ProgressEvent::Duplicates(duplicates));
-                    }
+            if store.insert(token) {
+                // New unique token — no separate counter here; caller
+                // derives unique_tokens from result.len() at the end.
+            } else {
+                duplicates += 1;
+                if duplicates % 100_000 == 0 {
+                    progress.on_event(ProgressEvent::Duplicates(duplicates));
                 }
+            }
             Ok(())
         })?;
 
@@ -303,33 +303,33 @@ fn scan_into_membership_set<P: ProgressSink, C: CancelCheck>(
         });
 
         scan_tokens(File::open(path)?, cancel, |raw| {
-                tokens_seen += 1;
-                if tokens_seen % 8_192 == 0 {
-                    ensure_not_canceled(cancel)?;
-                }
-                if tokens_seen % 100_000 == 0 {
-                    progress.on_event(ProgressEvent::TokensSeen(tokens_seen));
-                }
+            tokens_seen += 1;
+            if tokens_seen % 8_192 == 0 {
+                ensure_not_canceled(cancel)?;
+            }
+            if tokens_seen % 100_000 == 0 {
+                progress.on_event(ProgressEvent::TokensSeen(tokens_seen));
+            }
 
-                let mut token = raw;
-                if config.trim {
-                    token = token.trim();
-                }
-                if config.drop_empty && token.is_empty() {
-                    return Ok(());
-                }
-                if config.should_drop_by_length(token) {
-                    filtered += 1;
-                    return Ok(());
-                }
+            let mut token = raw;
+            if config.trim {
+                token = token.trim();
+            }
+            if config.drop_empty && token.is_empty() {
+                return Ok(());
+            }
+            if config.should_drop_by_length(token) {
+                filtered += 1;
+                return Ok(());
+            }
 
-                // Avoid allocating Box<str> for already-seen tokens (same
-                // pattern as frequency.rs / RamStore::insert).
-                if set.contains(token) {
-                    duplicates += 1;
-                } else {
-                    set.insert(token.into());
-                }
+            // Avoid allocating Box<str> for already-seen tokens (same
+            // pattern as frequency.rs / RamStore::insert).
+            if set.contains(token) {
+                duplicates += 1;
+            } else {
+                set.insert(token.into());
+            }
             Ok(())
         })?;
 

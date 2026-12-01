@@ -1,29 +1,34 @@
 use dedupe_backend::{
-    ApiDiskAlphabeticalMode, ApiMode, ApiOrdering, BackendJobEvent, BackendService,
-    CancelJobRequest, StartJobConfig, StartJobRequest,
+    ApiDiskAlphabeticalMode, ApiMode, ApiOrdering, ApiSetOp, BackendJobEvent, BackendService,
+    CancelJobRequest, FrequencyRequest, SetOpRequest, StartJobConfig, StartJobRequest,
 };
+use std::cell::Cell;
 use std::fs;
 use std::time::{Duration, Instant};
 
 fn make_ram_request(input: String, output: String) -> StartJobRequest {
     StartJobRequest {
-        config: StartJobConfig {
-            inputs: vec![input],
-            output,
-            allow_overwrite: false,
-            output_separator: ",".to_string(),
-            interpret_separator_escapes: false,
-            mode: ApiMode::Ram,
-            ordering: ApiOrdering::PreserveFirstSeen,
-            trim: true,
-            drop_empty: true,
-            drop_length_min: None,
-            drop_length_max: None,
-            disk_buckets: 64,
-            disk_alphabetical_mode: ApiDiskAlphabeticalMode::FastBucketLocal,
-            disk_run_bytes: 2 * 1024 * 1024,
-            per_file_stats: false,
-        },
+        config: make_ram_config(input, output),
+    }
+}
+
+fn make_ram_config<P>(input: P, output: P) -> StartJobConfig<P> {
+    StartJobConfig {
+        inputs: vec![input],
+        output,
+        allow_overwrite: false,
+        output_separator: ",".to_string(),
+        interpret_separator_escapes: false,
+        mode: ApiMode::Ram,
+        ordering: ApiOrdering::PreserveFirstSeen,
+        trim: true,
+        drop_empty: true,
+        drop_length_min: None,
+        drop_length_max: None,
+        disk_buckets: 64,
+        disk_alphabetical_mode: ApiDiskAlphabeticalMode::FastBucketLocal,
+        disk_run_bytes: 2 * 1024 * 1024,
+        per_file_stats: false,
     }
 }
 
@@ -131,30 +136,23 @@ fn cancel_job_forwards_canceled_event() {
 }
 
 #[test]
-fn second_start_is_rejected_while_running() {
+fn auto_rejects_invalid_disk_settings_before_admission() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let input1 = dir.path().join("in1.txt");
-    let output1 = dir.path().join("out1.txt");
-    let input2 = dir.path().join("in2.txt");
-    let output2 = dir.path().join("out2.txt");
-    fs::write(&input1, "a b c d e").expect("write input1");
-    fs::write(&input2, "f g h i j").expect("write input2");
-
+    let input = dir.path().join("in.txt");
+    let output = dir.path().join("out.txt");
+    fs::write(&input, "a b c").expect("write input");
     let backend = BackendService::new();
-    backend
-        .start_job(make_ram_request(
-            input1.to_string_lossy().to_string(),
-            output1.to_string_lossy().to_string(),
-        ))
-        .expect("first job");
-
-    let err = backend
-        .start_job(make_ram_request(
-            input2.to_string_lossy().to_string(),
-            output2.to_string_lossy().to_string(),
-        ))
-        .expect_err("second start should fail");
-    assert_eq!(err.category, "job_busy");
+    let mut config = make_ram_config(input, output);
+    config.mode = ApiMode::Auto;
+    config.disk_buckets = 0;
+    assert_eq!(
+        backend
+            .start_job_native(config, || false)
+            .unwrap_err()
+            .category,
+        "invalid_config"
+    );
+    assert!(!backend.get_runtime_state().is_running);
 }
 
 #[test]
@@ -263,13 +261,13 @@ fn runtime_state_transitions_running_to_idle() {
     let mut observed_idle = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Some(ev) = backend.next_event_timeout(Duration::from_millis(200)) {
-            if let BackendJobEvent::Done { .. } = ev {
-                let state = backend.get_runtime_state();
-                if !state.is_running && state.active_job_id.is_none() {
-                    observed_idle = true;
-                    break;
-                }
+        if let Some(BackendJobEvent::Done { .. }) =
+            backend.next_event_timeout(Duration::from_millis(200))
+        {
+            let state = backend.get_runtime_state();
+            if !state.is_running && state.active_job_id.is_none() {
+                observed_idle = true;
+                break;
             }
         }
     }
@@ -347,15 +345,180 @@ fn start_allows_existing_output_when_overwrite_enabled() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut done = false;
     while Instant::now() < deadline {
-        if let Some(ev) = backend.next_event_timeout(Duration::from_millis(200)) {
-            if let BackendJobEvent::Done { .. } = ev {
-                done = true;
-                break;
-            }
+        if let Some(BackendJobEvent::Done { .. }) =
+            backend.next_event_timeout(Duration::from_millis(200))
+        {
+            done = true;
+            break;
         }
     }
     assert!(done, "expected done");
 
     let out = fs::read_to_string(&output).expect("read output");
     assert_eq!(out, "a,b,c");
+}
+
+#[test]
+fn folder_rerun_omits_the_destination_and_deduplicates_overlapping_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let input = nested.join("in.txt");
+    let output = dir.path().join("ready.csv");
+    fs::write(&input, b"current current").unwrap();
+    fs::write(&output, b"obsolete").unwrap();
+    let mut config = make_ram_config(dir.path().to_path_buf(), output.clone());
+    config.inputs.extend([nested, input]);
+    config.allow_overwrite = true;
+
+    let backend = BackendService::new();
+    backend.start_job_native(config, || false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match backend.next_event_timeout(Duration::from_millis(100)) {
+            Some(BackendJobEvent::Done { stats, .. }) => {
+                assert_eq!(stats.files, 1);
+                assert_eq!(stats.tokens_seen, 2);
+                assert_eq!(fs::read(output).unwrap(), b"current");
+                return;
+            }
+            Some(BackendJobEvent::Error { message, .. }) => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    panic!("missing Done event");
+}
+
+#[test]
+fn destination_matching_either_set_operand_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    let other = dir.path().join("other.txt");
+    let output = dir.path().join("result.txt");
+    fs::write(&input, b"original").unwrap();
+    fs::write(&other, b"another input").unwrap();
+    fs::hard_link(&input, &output).unwrap();
+
+    let backend = BackendService::new();
+    for (left, right) in [(&input, &other), (&other, &input)] {
+        let err = backend
+            .run_set_op(SetOpRequest {
+                left: vec![left.to_str().unwrap().to_string()],
+                right: vec![right.to_str().unwrap().to_string()],
+                op: ApiSetOp::Union,
+                output: output.to_str().unwrap().to_string(),
+                allow_overwrite: true,
+                ordering: ApiOrdering::PreserveFirstSeen,
+                trim: true,
+                drop_empty: true,
+                drop_length_min: None,
+                drop_length_max: None,
+                output_separator: "\n".to_string(),
+                interpret_separator_escapes: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.category, "invalid_config");
+    }
+    assert_eq!(fs::read(&input).unwrap(), b"original");
+    assert_eq!(fs::read(&output).unwrap(), b"original");
+}
+
+#[cfg(unix)]
+#[test]
+fn destination_symlink_matching_explicit_input_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    let output = dir.path().join("result.txt");
+    fs::write(&input, b"original").unwrap();
+    std::os::unix::fs::symlink(&input, &output).unwrap();
+    let mut config = make_ram_config(input.clone(), output.clone());
+    config.allow_overwrite = true;
+    let err = BackendService::new()
+        .start_job_native(config, || false)
+        .unwrap_err();
+    assert_eq!(err.category, "invalid_config");
+    assert_eq!(fs::read(&input).unwrap(), b"original");
+    assert_eq!(fs::read_link(&output).unwrap(), input);
+}
+
+#[test]
+fn discovery_can_be_canceled_before_job_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("in.txt"), b"input").unwrap();
+    let output = dir.path().join("result.txt");
+    let backend = BackendService::new();
+    let checks = Cell::new(0);
+    let err = backend
+        .start_job_native(
+            make_ram_config(dir.path().to_path_buf(), output.clone()),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 4
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.category, "canceled");
+    assert!(!backend.get_runtime_state().is_running);
+    assert!(!output.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_entry_point_preserves_non_utf8_file_names() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir
+        .path()
+        .join(OsString::from_vec(b"input-\xff.txt".to_vec()));
+    let output = dir
+        .path()
+        .join(OsString::from_vec(b"result-\xff.txt".to_vec()));
+    fs::write(&input, b"one one two").unwrap();
+    let backend = BackendService::new();
+    backend
+        .start_job_native(make_ram_config(input, output.clone()), || false)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match backend.next_event_timeout(Duration::from_millis(100)) {
+            Some(BackendJobEvent::Done { .. }) => {
+                assert_eq!(fs::read(output).unwrap(), b"one,two");
+                return;
+            }
+            Some(BackendJobEvent::Error { message, .. }) => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    panic!("missing Done event");
+}
+
+#[test]
+fn frequency_reports_raw_tokens_and_rejects_single_filter_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    fs::write(&input, b"a bb ccc bb").unwrap();
+    let backend = BackendService::new();
+    let mut req = FrequencyRequest {
+        inputs: vec![input.to_str().unwrap().to_string()],
+        trim: true,
+        drop_empty: true,
+        drop_length_min: Some(1),
+        drop_length_max: Some(1),
+        top_n: Some(1),
+    };
+    let stats = backend.run_frequency_analysis(req.clone()).unwrap();
+    assert_eq!(stats.tokens_seen, 4);
+    assert_eq!(stats.tokens_accepted, 3);
+    assert_eq!(stats.filtered_by_length, 1);
+    assert_eq!(stats.unique_tokens, 2);
+    assert_eq!(stats.entries.len(), 1);
+    assert_eq!(stats.entries[0].token, "bb");
+    assert_eq!(stats.entries[0].count, 2);
+    req.drop_length_max = None;
+    assert_eq!(
+        backend.run_frequency_analysis(req).unwrap_err().category,
+        "invalid_config"
+    );
 }

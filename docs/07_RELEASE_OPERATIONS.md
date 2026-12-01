@@ -21,30 +21,31 @@ node scripts/release/prepare-release.mjs <X.Y.Z> --commit --tag --push
 The script (`scripts/release/prepare-release.mjs`) handles:
 - Bumping version in **all** versioned files (see table below)
 - Rebuilding the frontend
-- Running `cargo test --workspace`
+- Running the desktop frontend tests and both locked Rust test suites
 - Creating the release commit and annotated git tag
-- Pushing both to `origin/main`
+- Pushing the release commit and annotated tag atomically
 
 The CI pipeline (`desktop-release.yml`) triggers on the tag and:
-1. Verifies version coherence across all files (`scripts/ci/verify-release-consistency.sh`)
+1. Resolves the tag to an immutable commit reachable from main and checks the versions in that commit
 2. Runs `configure-updater.mjs` to write the correct `plugins.updater` block into `tauri.conf.json`
 3. Validates that the signing credentials required for the public desktop release lanes are present
 4. Builds signed Windows, macOS, and Linux bundles
 5. Verifies the updater artifacts required by each platform contract before upload
-6. Creates the GitHub Release and uploads artifacts
+6. Combines platform signatures and asset URLs into one static `latest.json`, rechecks the tag and uploads the release assets
 
 ### Files that must all carry the same version
 
 | File | Field |
 |---|---|
 | `apps/desktop/package.json` | `version` |
-| `apps/desktop/package-lock.json` | `version` (top-level) |
+| `apps/desktop/package-lock.json` | `version` and `packages[""].version` |
 | `apps/desktop/src-tauri/tauri.conf.json` | `version` |
 | `apps/desktop/src-tauri/Cargo.toml` | `version` |
 | `crates/core/Cargo.toml` | `version` |
 | `crates/job_runner/Cargo.toml` | `version` |
 | `crates/backend/Cargo.toml` | `version` |
 | `apps/cli/Cargo.toml` | `version` |
+| `Cargo.lock` and `apps/desktop/src-tauri/Cargo.lock` | Every local package version |
 
 If any file is out of sync the `verify-release-consistency.sh` CI check blocks the build immediately.
 
@@ -71,7 +72,7 @@ The public desktop release lanes are now opinionated:
 
 - **Windows:** `NSIS -setup.exe` is the canonical end-user installer. It is built in `currentUser` mode and is the bundle referenced by the updater lane.
 - **macOS:** `.dmg` is the canonical first-install artifact. The updater lane uses the generated `.app.tar.gz` plus `.sig`.
-- **Linux:** updater behavior is unchanged, but tagged releases are still expected to emit `latest.json` and signed updater artifacts.
+- **Linux:** the updater uses the AppImage and its matching `.AppImage.sig`. The publisher assembles the shared feed after the three platform builds.
 
 Do **not** treat `MSI` as the normal end-user Windows path. If an `MSI` is ever reintroduced, it must remain a separate manual/enterprise lane with its own explicit upgrade contract.
 

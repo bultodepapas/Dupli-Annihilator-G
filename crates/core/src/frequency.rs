@@ -26,12 +26,11 @@ pub struct FrequencyStats {
 ///
 /// # Behaviour
 ///
-/// - Does **not** call [`Config::validate`] because no output file is written.
-///   An empty `config.inputs` is accepted and returns `Ok(vec![])`.
+/// - Validates the length filter and permits an empty input list.
 /// - Respects `config.trim`, `config.drop_empty`, and the length-filter fields
 ///   (`drop_length_min` / `drop_length_max`) in the same order as [`run`].
-/// - Cancellation is checked once per line and additionally every 8 192
-///   tokens; [`ProgressEvent`] is emitted every 100 000 tokens and at file
+/// - Cancellation is checked once per read and additionally every 8 192
+///   tokens. [`ProgressEvent`] is emitted every 100 000 tokens and at file
 ///   start / finish boundaries.
 ///
 /// [`run`]: crate::run
@@ -116,9 +115,7 @@ pub fn token_frequency_top_n<P: ProgressSink, C: CancelCheck>(
     // Primary key: descending count.  Secondary: ascending token text for
     // fully deterministic output (stable sort not required; unstable is fine
     // here because the secondary key breaks all ties).
-    let rank = |a: &(Box<str>, u64), b: &(Box<str>, u64)| {
-        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-    };
+    let rank = |a: &(Box<str>, u64), b: &(Box<str>, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     if take < entries.len() {
         entries.select_nth_unstable_by(take, rank);
         entries.truncate(take);
@@ -137,6 +134,31 @@ mod tests {
     use crate::{cancel::NoCancel, config::Config, progress::NoProgress};
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn top_n_ranks_ties_and_keeps_full_corpus_totals() {
+        let file = write_temp("b a c b c d e e");
+        let mut config = cfg(vec![file.path().into()]);
+        config.drop_length_min = Some(2);
+        config.drop_length_max = Some(2);
+        let second = write_temp("zz y");
+        config.inputs.push(second.path().into());
+
+        let full = token_frequency_top_n(&config, None, &NoProgress, &NoCancel).unwrap();
+        assert_eq!(full.tokens_seen, 10);
+        assert_eq!(full.tokens_accepted, 9);
+        assert_eq!(full.filtered_by_length, 1);
+        assert_eq!(full.unique_tokens, 6);
+        assert_eq!(full.entries[0].0.as_ref(), "b");
+        assert_eq!(full.entries[1].0.as_ref(), "c");
+
+        for top in [0, 1, 2, 6, 10] {
+            let ranked = token_frequency_top_n(&config, Some(top), &NoProgress, &NoCancel).unwrap();
+            assert_eq!(ranked.entries, full.entries[..top.min(full.entries.len())]);
+            assert_eq!(ranked.unique_tokens, full.unique_tokens);
+            assert_eq!(ranked.tokens_seen, full.tokens_seen);
+        }
+    }
 
     // ── helpers ──────────────────────────────────────────────────────────────
 

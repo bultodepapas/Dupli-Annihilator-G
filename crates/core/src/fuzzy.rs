@@ -3,14 +3,12 @@ use crate::{
     config::{Config, OutputOrdering},
     dedupe_ram::RamStore,
     progress::{ProgressEvent, ProgressSink},
-    text_line_reader::LossyLineReader,
-    token_iter::TokenIter,
+    text_line_reader::scan_tokens,
     writer::OutputWriter,
 };
 use ahash::RandomState;
 use hashbrown::HashMap;
 use std::fs::File;
-use std::io::BufReader;
 use std::time::Instant;
 
 /// Statistics returned by [`fuzzy_dedup_inputs`].
@@ -72,60 +70,75 @@ impl UnionFind {
 
 // ── Bounded Levenshtein distance ──────────────────────────────────────────────
 
-/// Returns the Levenshtein edit distance between `a` and `b`, capped at
-/// `max + 1` when the true distance exceeds `max`.
-///
-/// Operates on Unicode scalar values (chars) so multibyte characters count as
-/// one edit — consistent with the tokenisation model used by the dedup engine.
-///
-/// Uses a single rolling row (O(min(|a|, |b|)) space) and applies two pruning
-/// strategies to exit early:
-///
-/// 1. **Length-difference early exit** — if `|la − lb| > max` the distance is
-///    already `> max` without examining any cells.
-/// 2. **Row-minimum pruning** — once the minimum value in the current DP row
-///    exceeds `max`, no subsequent row can produce a smaller result.
+/// Compare only cells within the edit-distance band. Values outside it cannot
+/// reach the requested distance and are represented by the capped sentinel.
+fn levenshtein_chars(
+    a: &[char],
+    b: &[char],
+    max: usize,
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+    cancel: &impl CancelCheck,
+) -> anyhow::Result<usize> {
+    let cap = max.saturating_add(1);
+    if a.len().abs_diff(b.len()) > max {
+        return Ok(cap);
+    }
+    if a.is_empty() || b.is_empty() {
+        return Ok(a.len().max(b.len()));
+    }
+
+    prev.resize(b.len() + 1, 0);
+    curr.resize(b.len() + 1, 0);
+    let initial_end = b.len().min(max);
+    for (j, cell) in prev.iter_mut().take(initial_end + 1).enumerate() {
+        *cell = j;
+    }
+    if initial_end < b.len() {
+        prev[initial_end + 1] = cap;
+    }
+
+    for (row, &a_char) in a.iter().enumerate() {
+        let i = row + 1;
+        if i % 2_048 == 0 {
+            ensure_not_canceled(cancel)?;
+        }
+        let start = i.saturating_sub(max).max(1);
+        let end = i.saturating_add(max).min(b.len());
+        curr[start - 1] = if start == 1 { i.min(cap) } else { cap };
+        let mut best = curr[start - 1];
+        for j in start..=end {
+            let sub = usize::from(a_char != b[j - 1]);
+            curr[j] = prev[j]
+                .saturating_add(1)
+                .min(curr[j - 1].saturating_add(1))
+                .min(prev[j - 1].saturating_add(sub))
+                .min(cap);
+            best = best.min(curr[j]);
+        }
+        if best > max {
+            return Ok(cap);
+        }
+        if end < b.len() {
+            curr[end + 1] = cap;
+        }
+        std::mem::swap(prev, curr);
+    }
+
+    Ok(prev[b.len()])
+}
+
+#[cfg(test)]
 fn levenshtein_bounded(a: &str, b: &str, max: usize) -> usize {
-    // Collect into char vecs; swap so the shorter string is `a` (smaller row).
-    let mut a_chars: Vec<char> = a.chars().collect();
-    let mut b_chars: Vec<char> = b.chars().collect();
-    if a_chars.len() > b_chars.len() {
-        std::mem::swap(&mut a_chars, &mut b_chars);
-    }
-    let la = a_chars.len();
-    let lb = b_chars.len();
-
-    // After the swap la ≤ lb, so lb − la never underflows.
-    if lb - la > max {
-        return max + 1;
-    }
-    if la == 0 {
-        return lb;
-    }
-
-    // prev[j] = edit distance between a[0..i] and b[0..j] for the previous i.
-    let mut prev: Vec<usize> = (0..=lb).collect();
-    let mut curr: Vec<usize> = vec![0; lb + 1];
-
-    for (i, &ca) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let sub = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + sub);
-            if curr[j + 1] < row_min {
-                row_min = curr[j + 1];
-            }
-        }
-
-        if row_min > max {
-            return max + 1;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-
-    prev[lb]
+    levenshtein_chars(
+        &a.chars().collect::<Vec<_>>(),
+        &b.chars().collect::<Vec<_>>(),
+        max,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &crate::NoCancel,
+    )
+    .unwrap()
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -144,42 +157,72 @@ fn levenshtein_bounded(a: &str, b: &str, max: usize) -> usize {
 ///
 /// # Complexity
 ///
-/// O(u²) pairwise comparisons where `u = tokens.len()`.  Practical upper bound
-/// is ~100 000 unique tokens; above that the quadratic cost dominates.
+/// Only tokens whose character lengths differ by at most `max_edit` are
+/// compared. The worst case is quadratic, so estimated edit work is capped.
 ///
 /// # Cancellation
 ///
-/// `cancel` is checked once every 8 192 pairwise comparisons.
+/// Cancellation is checked between phases and periodically during edit work.
 pub fn fuzzy_cluster<C: CancelCheck>(
     tokens: &[Box<str>],
     max_edit: usize,
     cancel: &C,
 ) -> anyhow::Result<Vec<Box<str>>> {
+    ensure_not_canceled(cancel)?;
     let n = tokens.len();
     if n == 0 {
         return Ok(Vec::new());
     }
 
-    let mut uf = UnionFind::new(n);
-    let mut comparisons: u64 = 0;
+    let mut decoded = Vec::with_capacity(n);
+    for (index, token) in tokens.iter().enumerate() {
+        if index % 2_048 == 0 {
+            ensure_not_canceled(cancel)?;
+        }
+        decoded.push(token.chars().collect::<Vec<_>>());
+    }
+    let mut by_length: Vec<_> = (0..n).collect();
+    by_length.sort_unstable_by_key(|&index| decoded[index].len());
 
-    for i in 0..n {
-        for j in (i + 1)..n {
+    const MAX_EDIT_CELLS: usize = 1_000_000_000;
+    let mut remaining_work = MAX_EDIT_CELLS;
+    let mut uf = UnionFind::new(n);
+    let mut comparisons = 0usize;
+    let mut prev = Vec::new();
+    let mut curr = Vec::new();
+    let band = max_edit.saturating_mul(2).saturating_add(1);
+    for (position, &i) in by_length.iter().enumerate() {
+        for &j in &by_length[position + 1..] {
+            let a = &decoded[i];
+            let b = &decoded[j];
+            if b.len() - a.len() > max_edit {
+                break;
+            }
             comparisons += 1;
             if comparisons % 8_192 == 0 {
                 ensure_not_canceled(cancel)?;
             }
-            if levenshtein_bounded(&tokens[i], &tokens[j], max_edit) <= max_edit {
+            let estimated_work = a.len().max(1).saturating_mul(b.len().max(1).min(band));
+            remaining_work = remaining_work.checked_sub(estimated_work).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "fuzzy comparison budget exceeded; reduce the vocabulary or edit distance"
+                )
+            })?;
+            if levenshtein_chars(a, b, max_edit, &mut prev, &mut curr, cancel)? <= max_edit {
                 uf.union(i, j);
             }
         }
     }
+    ensure_not_canceled(cancel)?;
 
     // For each cluster root collect the index of the lex-smallest token.
     let mut cluster_min: HashMap<usize, usize, RandomState> =
         HashMap::with_capacity_and_hasher(n / 2 + 1, RandomState::new());
 
     for idx in 0..n {
+        if idx % 8_192 == 0 {
+            ensure_not_canceled(cancel)?;
+        }
         let root = uf.find(idx);
         cluster_min
             .entry(root)
@@ -227,8 +270,12 @@ pub fn fuzzy_dedup_inputs<P: ProgressSink, C: CancelCheck>(
         "max_edit must be between 1 and 10, got {max_edit}"
     );
     config.validate()?;
+    config.validate_output_identity(&[])?;
+    ensure_not_canceled(cancel)?;
 
     let started = Instant::now();
+    let source = crate::rich_input_resolver::resolve_analysis_inputs(config, progress, cancel)?;
+    let config = &source.resolved_config;
     let total_files = config.inputs.len();
 
     // ── Phase 1: exact dedup ──────────────────────────────────────────────────
@@ -244,8 +291,6 @@ pub fn fuzzy_dedup_inputs<P: ProgressSink, C: CancelCheck>(
     store.reserve(16 * 1024);
 
     let mut tokens_seen: u64 = 0;
-    // Buffer reused across all files — LossyLineReader::read_line clears it.
-    let mut line = String::new();
 
     for (idx, path) in config.inputs.iter().enumerate() {
         ensure_not_canceled(cancel)?;
@@ -254,30 +299,18 @@ pub fn fuzzy_dedup_inputs<P: ProgressSink, C: CancelCheck>(
             total: total_files,
         });
 
-        let file = File::open(path)?;
-        let mut reader = LossyLineReader::new(BufReader::new(file));
-
-        loop {
-            ensure_not_canceled(cancel)?;
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
+        scan_tokens(File::open(path)?, cancel, |raw| {
+            tokens_seen += 1;
+            if tokens_seen % 8_192 == 0 {
+                ensure_not_canceled(cancel)?;
             }
-            for raw in TokenIter::new(&line) {
-                let token = if config.trim { raw.trim() } else { raw };
-                if config.drop_empty && token.is_empty() {
-                    continue;
-                }
-                if config.should_drop_by_length(token) {
-                    continue;
-                }
-                store.insert(token);
-                tokens_seen += 1;
-                if tokens_seen % 8_192 == 0 {
-                    ensure_not_canceled(cancel)?;
-                }
+            let token = if config.trim { raw.trim() } else { raw };
+            if (config.drop_empty && token.is_empty()) || config.should_drop_by_length(token) {
+                return Ok(());
             }
-        }
+            store.insert(token);
+            Ok(())
+        })?;
 
         progress.on_event(ProgressEvent::FileFinished {
             index: idx + 1,
@@ -320,11 +353,14 @@ pub fn fuzzy_dedup_inputs<P: ProgressSink, C: CancelCheck>(
 
     // ── Write output ──────────────────────────────────────────────────────────
 
-    let mut writer = OutputWriter::create(&config.output, config.output_separator.clone())?;
+    progress.on_event(ProgressEvent::Stage("WritingOutput"));
+    ensure_not_canceled(cancel)?;
+    let mut writer = OutputWriter::for_config(config)?;
     for token in &representatives {
+        ensure_not_canceled(cancel)?;
         writer.write_token(token)?;
     }
-    writer.finish()?;
+    writer.finish_with_cancel(cancel)?;
 
     Ok(FuzzyStats {
         tokens_seen,
@@ -416,6 +452,64 @@ mod tests {
     }
 
     // ── fuzzy_cluster (pure) ──────────────────────────────────────────────────
+
+    #[test]
+    fn edit_band_and_length_candidates_match_the_all_pairs_oracle() {
+        fn full_distance(a: &str, b: &str) -> usize {
+            let b = b.chars().collect::<Vec<_>>();
+            let mut row = (0..=b.len()).collect::<Vec<_>>();
+            for (i, a_char) in a.chars().enumerate() {
+                let mut diagonal = row[0];
+                row[0] = i + 1;
+                for (j, &b_char) in b.iter().enumerate() {
+                    let prior = row[j + 1];
+                    row[j + 1] = (row[j] + 1)
+                        .min(prior + 1)
+                        .min(diagonal + usize::from(a_char != b_char));
+                    diagonal = prior;
+                }
+            }
+            row[b.len()]
+        }
+
+        let tokens: Vec<Box<str>> = [
+            "", "a", "ab", "abc", "b", "ba", "bac", "c", "café", "cafe", "cafè", "éα", "αé", "é",
+            "α", "αα", "🐈", "🐈猫", "猫", "cab", "zzzz", "zzzy", "mmm", "mmmmmm",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        for max in 0..=4 {
+            let mut oracle = UnionFind::new(tokens.len());
+            for (i, a) in tokens.iter().enumerate() {
+                for (j, b) in tokens.iter().enumerate().skip(i + 1) {
+                    let distance = full_distance(a, b);
+                    assert_eq!(levenshtein_bounded(a, b, max), distance.min(max + 1));
+                    if distance <= max {
+                        oracle.union(i, j);
+                    }
+                }
+            }
+            let mut representatives = std::collections::BTreeMap::new();
+            for (index, token) in tokens.iter().enumerate() {
+                representatives
+                    .entry(oracle.find(index))
+                    .and_modify(|best: &mut &str| *best = (*best).min(token))
+                    .or_insert(token);
+            }
+            let expected = representatives
+                .into_values()
+                .collect::<std::collections::BTreeSet<_>>();
+            let actual = fuzzy_cluster(&tokens, max, &NoCancel).unwrap();
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|token| token.as_ref())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn empty_tokens_returns_empty() {

@@ -149,12 +149,10 @@ pub fn run_with_control<P: ProgressSink, C: CancelCheck>(
     Ok(stats)
 }
 
-/// Returns the mode that will actually be used when running `config`.
-///
-/// For [`Mode::Ram`] and [`Mode::Disk`] this is the mode itself. For
-/// [`Mode::Auto`] the function samples the workload after any rich-input
-/// extraction, inspects current host memory, and estimates the RAM cost of
-/// the dedupe set before deciding between RAM and DISK.
+/// Previews the mode using the given input files and current host memory.
+/// `run` resolves document inputs before applying the same planning rules.
+/// For Auto, the executed mode is recorded in [`Stats::mode_effective`].
+/// A planning error in this preview falls back to Disk.
 pub fn effective_mode(config: &Config) -> Mode {
     if config.mode == Mode::Auto {
         plan_execution(config, &SystemMemoryProbe, &NoCancel)
@@ -208,7 +206,9 @@ fn sample_workload(config: &Config, cancel: &impl CancelCheck) -> anyhow::Result
             }
         }
     }
-    let total_input_bytes = files.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    let total_input_bytes = files
+        .iter()
+        .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
     let mut sampled = WorkloadSample::empty(total_input_bytes);
     let mut sampled_token_bytes: u64 = 0;
     let mut seen: HashSet<Box<str>, RandomState> = HashSet::with_hasher(RandomState::new());
@@ -219,11 +219,11 @@ fn sample_workload(config: &Config, cancel: &impl CancelCheck) -> anyhow::Result
     let selected = if files.len() <= SAMPLE_MAX_FILES {
         files
     } else {
-        let mut selected = Vec::with_capacity(SAMPLE_MAX_FILES);
+        let mut indices = Vec::with_capacity(SAMPLE_MAX_FILES);
         let mut cumulative: u128 = 0;
         let mut quantile = 0;
-        for (path, size) in files {
-            cumulative += u128::from(size);
+        for (index, (_, size)) in files.iter().enumerate() {
+            cumulative += u128::from(*size);
             let previous_quantile = quantile;
             while quantile < SAMPLE_MAX_FILES
                 && cumulative * (2 * SAMPLE_MAX_FILES) as u128
@@ -232,10 +232,22 @@ fn sample_workload(config: &Config, cancel: &impl CancelCheck) -> anyhow::Result
                 quantile += 1;
             }
             if quantile > previous_quantile {
-                selected.push((path, size));
+                indices.push(index);
             }
         }
-        selected
+        // If a large file covers several byte quantiles, use free slots to
+        // sample smaller files at evenly spaced positions.
+        for quantile in 0..SAMPLE_MAX_FILES {
+            if indices.len() == SAMPLE_MAX_FILES {
+                break;
+            }
+            let index = quantile * (files.len() - 1) / (SAMPLE_MAX_FILES - 1);
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+        indices.sort_unstable();
+        indices.into_iter().map(|index| files[index]).collect()
     };
 
     let per_file_budget = if selected.is_empty() {
@@ -453,46 +465,45 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
 
         let file = File::open(path)?;
         let result = scan_tokens(file, cancel, |raw| {
-                stats.tokens_seen += 1;
-                pf_tokens_seen += 1;
-                if stats.tokens_seen % 8_192 == 0 {
-                    ensure_not_canceled(cancel)?;
-                }
-                if stats.tokens_seen % 100_000 == 0 {
-                    progress.on_event(ProgressEvent::TokensSeen(stats.tokens_seen));
-                }
+            stats.tokens_seen += 1;
+            pf_tokens_seen += 1;
+            if stats.tokens_seen % 8_192 == 0 {
+                ensure_not_canceled(cancel)?;
+            }
+            if stats.tokens_seen % 100_000 == 0 {
+                progress.on_event(ProgressEvent::TokensSeen(stats.tokens_seen));
+            }
 
-                let mut token = raw;
-                if config.trim {
-                    token = token.trim();
+            let mut token = raw;
+            if config.trim {
+                token = token.trim();
+            }
+            if config.drop_empty && token.is_empty() {
+                return Ok(());
+            }
+            if config.should_drop_by_length(token) {
+                stats.filtered_by_length += 1;
+                pf_filtered += 1;
+                if stats.filtered_by_length % 100_000 == 0 {
+                    progress.on_event(ProgressEvent::FilteredByLength(stats.filtered_by_length));
                 }
-                if config.drop_empty && token.is_empty() {
-                    return Ok(());
-                }
-                if config.should_drop_by_length(token) {
-                    stats.filtered_by_length += 1;
-                    pf_filtered += 1;
-                    if stats.filtered_by_length % 100_000 == 0 {
-                        progress
-                            .on_event(ProgressEvent::FilteredByLength(stats.filtered_by_length));
-                    }
-                    return Ok(());
-                }
+                return Ok(());
+            }
 
-                if store.insert(token) {
-                    stats.unique_tokens += 1;
-                    pf_unique_new += 1;
-                    if stats.unique_tokens % 100_000 == 0 {
-                        progress.on_event(ProgressEvent::UniqueTokens(stats.unique_tokens));
-                    }
-                } else {
-                    stats.duplicates += 1;
-                    pf_duplicates += 1;
-                    if stats.duplicates % 100_000 == 0 {
-                        progress.on_event(ProgressEvent::Duplicates(stats.duplicates));
-                    }
+            if store.insert(token) {
+                stats.unique_tokens += 1;
+                pf_unique_new += 1;
+                if stats.unique_tokens % 100_000 == 0 {
+                    progress.on_event(ProgressEvent::UniqueTokens(stats.unique_tokens));
                 }
-                Ok(())
+            } else {
+                stats.duplicates += 1;
+                pf_duplicates += 1;
+                if stats.duplicates % 100_000 == 0 {
+                    progress.on_event(ProgressEvent::Duplicates(stats.duplicates));
+                }
+            }
+            Ok(())
         });
         stats.report_counts(progress);
         result?;
@@ -594,7 +605,10 @@ mod tests {
         decide_auto_mode, sample_workload, MemorySnapshot, WorkloadSample,
         AUTO_LOW_MEMORY_INPUT_BYTES,
     };
-    use crate::{config::{Config, DiskAlphabeticalMode, Mode, OutputOrdering}, NoCancel};
+    use crate::{
+        config::{Config, DiskAlphabeticalMode, Mode, OutputOrdering},
+        NoCancel,
+    };
     use std::fs;
 
     fn make_cfg(inputs: Vec<std::path::PathBuf>) -> Config {
@@ -729,5 +743,39 @@ mod tests {
         assert_eq!(sample.sample_tokens, 2);
         assert_eq!(sample.sample_unique_tokens, 2);
         assert_eq!(sample.sample_duplicate_tokens, 0);
+    }
+
+    #[test]
+    fn sampling_caps_a_single_line_without_dropping_its_last_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("no_newline.csv");
+        let text = format!("{}tail", "lead,".repeat(160_000));
+        fs::write(&input, text).unwrap();
+        let cfg = make_cfg(vec![input]);
+        let sample = sample_workload(&cfg, &NoCancel).unwrap();
+        assert!(sample.sampled_bytes <= super::SAMPLE_PER_FILE_BYTES);
+        assert!(sample.sampled_bytes >= super::SAMPLE_PER_FILE_BYTES - 2);
+        assert_eq!(sample.sample_unique_tokens, 2);
+        assert!(sample.sample_tokens < 55_000);
+    }
+
+    #[test]
+    fn sampling_reaches_a_large_file_after_many_tiny_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = Vec::new();
+        for index in 0..8 {
+            let path = dir.path().join(format!("tiny{index}.txt"));
+            fs::write(&path, "repeated repeated").unwrap();
+            input.push(path);
+        }
+        let tail = dir.path().join("large.txt");
+        let text = (0..30_000)
+            .map(|index| format!("word{index:05},"))
+            .collect::<String>();
+        fs::write(&tail, text).unwrap();
+        input.push(tail);
+        let sample = sample_workload(&make_cfg(input), &NoCancel).unwrap();
+        assert!(sample.sample_unique_tokens > 10_000);
+        assert!(sample.sampled_bytes <= super::SAMPLE_TOTAL_BYTES);
     }
 }

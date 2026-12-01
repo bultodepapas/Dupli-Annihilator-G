@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { execSync } from "node:child_process";
-import { resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { dirname, resolve } from "node:path";
 
 const args = process.argv.slice(2);
 const targetVersion = args[0];
@@ -31,33 +31,29 @@ if (doPush && !doTag) {
   process.exit(1);
 }
 
-function quoteArg(arg) {
-  if (/^[a-zA-Z0-9_./:-]+$/.test(arg)) {
-    return arg;
-  }
-  return `"${arg.replace(/"/g, '\\"')}"`;
+const allowed = new Set(["--allow-dirty", "--dry-run", "--skip-build", "--skip-tests", "--commit", "--tag", "--push"]);
+for (const flag of flags) if (!allowed.has(flag)) throw Error("Unknown option " + flag);
+if (doTag && !doCommit) throw Error("--tag requires --commit");
+if (doTag && (skipBuild || skipTests)) throw Error("Tagged releases require build and tests");
+if (doTag && execFileSync("git", ["branch", "--show-current"], { encoding: "utf8" }).trim() !== "main") {
+  throw Error("A release tag must be prepared on main");
 }
-
-function run(cmd, options = {}) {
-  const printable = cmd.map((arg) => quoteArg(arg)).join(" ");
-  console.log(`$ ${printable}`);
-  if (dryRun) {
-    return;
-  }
-  execSync(printable, { stdio: "inherit", ...options });
+if (doTag && execFileSync("git", ["tag", "--list", "v" + targetVersion], { encoding: "utf8" }).trim()) {
+  throw Error("Release tag already exists");
 }
-
-function runCargoTests() {
-  try {
-    run(["cargo", "test", "--workspace", "--locked"]);
-  } catch (err) {
-    console.warn("cargo test --workspace --locked failed, retrying without --locked");
-    run(["cargo", "test", "--workspace"]);
+function run([exe, ...args]) {
+  console.log("$ " + [exe, ...args].join(" "));
+  if (dryRun) return;
+  if (exe === "npm" && process.platform === "win32") {
+    const npmCli = resolve(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
+    execFileSync(process.execPath, [npmCli, ...args], { stdio: "inherit" });
+  } else {
+    execFileSync(exe, args, { stdio: "inherit" });
   }
 }
 
 if (!allowDirty) {
-  const status = execSync("git status --porcelain", { encoding: "utf8" }).trim();
+  const status = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" }).trim();
   if (status.length > 0) {
     console.error("Working tree is not clean. Commit/stash changes first, or use --allow-dirty.");
     process.exit(1);
@@ -73,16 +69,17 @@ if (dryRun) {
 }
 run(bumpArgs);
 
-run(["node", "scripts/release/configure-updater.mjs"]);
-run(["npm", "--prefix", "apps/desktop", "install", "--package-lock-only"]);
-run(["cargo", "generate-lockfile"], { cwd: resolve(process.cwd(), "apps/desktop/src-tauri") });
-
-if (!skipBuild) {
-  run(["npm", "--prefix", "apps/desktop", "run", "build"]);
+run(["bash", "scripts/ci/verify-release-consistency.sh", "v" + targetVersion]);
+for (const manifest of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"]) {
+  run(["cargo", "tree", "--locked", "--depth", "0", "--manifest-path", manifest]);
 }
-
+if (!skipBuild || !skipTests) run(["npm", "ci", "--prefix", "apps/desktop"]);
 if (!skipTests) {
-  runCargoTests();
+  run(["npm", "test", "--prefix", "apps/desktop"]);
+  run(["cargo", "test", "--workspace", "--locked"]);
+  run(["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked"]);
+} else if (!skipBuild) {
+  run(["npm", "--prefix", "apps/desktop", "run", "build"]);
 }
 
 const releaseFiles = [
@@ -101,7 +98,7 @@ const releaseFiles = [
 
 if (doCommit) {
   run(["git", "add", ...releaseFiles]);
-  run(["git", "commit", "-m", `chore(release): prepare v${targetVersion}`]);
+  run(["git", "commit", "--only", "-m", `chore(release): prepare v${targetVersion}`, "--", ...releaseFiles]);
 }
 
 if (doTag) {
@@ -109,15 +106,7 @@ if (doTag) {
 }
 
 if (doPush) {
-  run(["git", "push", "origin", "main"]);
-  run(["git", "push", "origin", `v${targetVersion}`]);
+  run(["git", "push", "--atomic", "origin", "HEAD:refs/heads/main", `refs/tags/v${targetVersion}`]);
 }
 
-console.log("Release preparation completed.");
-console.log("Summary:");
-console.log(`- version: ${targetVersion}`);
-console.log(`- build: ${skipBuild ? "skipped" : "ok"}`);
-console.log(`- tests: ${skipTests ? "skipped" : "ok"}`);
-console.log(`- commit: ${doCommit ? "requested" : "not requested"}`);
-console.log(`- tag: ${doTag ? "requested" : "not requested"}`);
-console.log(`- push: ${doPush ? "requested" : "not requested"}`);
+console.log(dryRun ? "Dry run completed. Commands above were not executed." : "Release preparation completed.");

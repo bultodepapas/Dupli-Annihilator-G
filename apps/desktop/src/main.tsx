@@ -89,6 +89,7 @@ type ProgressSnapshot = {
   filesTotal: number;
   stageItemsDone: number;
   stageItemsTotal: number;
+  progressPpm: number | null;
   currentInputPath: string | null;
   tokensSeen: number;
   uniqueTokens: number;
@@ -208,6 +209,7 @@ const EMPTY_PROGRESS: ProgressSnapshot = {
   filesTotal: 0,
   stageItemsDone: 0,
   stageItemsTotal: 0,
+  progressPpm: null,
   currentInputPath: null,
   tokensSeen: 0,
   uniqueTokens: 0,
@@ -297,6 +299,7 @@ function jobReducer(state: JobState, action: JobAction): JobState {
           stageItemsDone: 0,
           stageItemsTotal: 0,
           currentInputPath: null,
+          progressPpm: null,
         },
       };
     case "event_finished":
@@ -512,10 +515,11 @@ function formatElapsed(elapsedMs: number): string {
 
 function computeProgressPercent(progress: ProgressSnapshot, runStatus: RunStatus): number | null {
   if (runStatus === "done") return 100;
+  if (progress.progressPpm !== null) return Math.min(99, progress.progressPpm / 10_000);
   if (progress.stageItemsTotal > 0) {
     return Math.min(99, (progress.stageItemsDone / progress.stageItemsTotal) * 100);
   }
-  if (progress.stage === "Tokenizing" || progress.stage === "PartitioningBuckets") {
+  if (["Tokenizing", "PartitioningBuckets", "GeneratingRuns"].includes(progress.stage)) {
     return progress.filesTotal > 0
       ? Math.min(99, (progress.filesDone / progress.filesTotal) * 100)
       : null;
@@ -951,6 +955,7 @@ type UpdateBannerProps = {
   updateDownloadPct: number | null;
   appInfo: AppInfo | null;
   updaterInstallReady: boolean;
+  workUnavailable: boolean;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onInstall: () => void;
   onOpenRelease: () => void;
@@ -965,6 +970,7 @@ const UpdateBanner = React.memo(function UpdateBanner({
   updateDownloadPct,
   appInfo,
   updaterInstallReady,
+  workUnavailable,
   tr,
   onInstall,
   onOpenRelease,
@@ -976,7 +982,13 @@ const UpdateBanner = React.memo(function UpdateBanner({
     <section className="card update-banner toast">
       <div className="toast-header">
         <h2>{tr("update.banner_title", { version: availableUpdate.tag })}</h2>
-        <button className="toast-close" type="button" onClick={onDismiss} aria-label="Close">✕</button>
+        <button
+          className="toast-close"
+          type="button"
+          onClick={onDismiss}
+          disabled={updateStatus === "downloading" || updateStatus === "ready_to_restart"}
+          aria-label="Close"
+        >✕</button>
       </div>
       <p>{tr("update.banner_body", { current: appInfo?.appVersion ?? "-", latest: availableUpdate.tag })}</p>
       {availableUpdate.isMajor ? <p>{tr("update.major_notice")}</p> : null}
@@ -985,14 +997,14 @@ const UpdateBanner = React.memo(function UpdateBanner({
       ) : null}
       <div className="update-actions">
         {updateStatus === "ready_to_restart" ? (
-          <button className="primary" type="button" onClick={onRestart}>
+          <button className="primary" type="button" disabled={workUnavailable} onClick={onRestart}>
             {tr("button.restart_to_apply")}
           </button>
         ) : updaterInstallReady && !availableUpdate.isMajor ? (
           <button
             className="primary"
             type="button"
-            disabled={updateStatus === "downloading"}
+            disabled={workUnavailable || updateStatus === "downloading" || updateStatus === "checking"}
             onClick={onInstall}
           >
             {updateStatus === "downloading" ? tr("button.installing_update") : tr("button.install_update")}
@@ -1009,7 +1021,7 @@ const UpdateBanner = React.memo(function UpdateBanner({
         <button
           className="secondary"
           type="button"
-          disabled={updateStatus === "checking" || updateStatus === "downloading"}
+          disabled={updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "ready_to_restart"}
           onClick={onCheckForUpdates}
         >
           {tr("button.check_updates")}
@@ -1029,6 +1041,7 @@ type SummaryScreenProps = {
   summaryStageRows: Array<[string, number]>;
   appInfo: AppInfo | null;
   canRun: boolean;
+  workPending: boolean;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onOpenOutput: () => void;
   onOpenFolder: () => void;
@@ -1047,6 +1060,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
   summaryStageRows,
   appInfo,
   canRun,
+  workPending,
   tr,
   onOpenOutput,
   onOpenFolder,
@@ -1256,7 +1270,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
           <button className="secondary" onClick={onCopyReport}>{tr("button.copy_report")}</button>
           <button className="secondary" onClick={onExportJson}>{tr("button.export_json")}</button>
           <button className="secondary" onClick={onClose}>{tr("button.close_report")}</button>
-          <button className="secondary" onClick={onReset}>{tr("button.reset")}</button>
+          <button className="secondary" disabled={workPending} onClick={onReset}>{tr("button.reset")}</button>
           <button className="primary" disabled={!canRun} onClick={onRunAgain}>{tr("button.run_again")}</button>
         </div>
       </footer>
@@ -1721,6 +1735,7 @@ type FuzzyClusterPanelProps = {
   maxEdit: number;
   outputPath: string;
   status: "idle" | "running" | "done" | "error";
+  workUnavailable: boolean;
   result: FuzzyClusterResult | null;
   message: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
@@ -1737,6 +1752,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
   maxEdit,
   outputPath,
   status,
+  workUnavailable,
   result,
   message,
   tr,
@@ -1800,7 +1816,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
           className="primary"
           type="button"
           onClick={onRun}
-          disabled={busy || !canRun}
+          disabled={workUnavailable || !canRun}
         >
           {busy ? tr("fuzzy.running") : tr("fuzzy.run")}
         </button>
@@ -1853,6 +1869,7 @@ type SetOpPanelProps = {
   op: SetOpKind;
   outputPath: string;
   status: "idle" | "running" | "done" | "error";
+  workUnavailable: boolean;
   result: SetOpResult | null;
   message: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
@@ -1872,6 +1889,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
   op,
   outputPath,
   status,
+  workUnavailable,
   result,
   message,
   tr,
@@ -1960,7 +1978,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
           className="primary"
           type="button"
           onClick={onRun}
-          disabled={busy || !canRun}
+          disabled={workUnavailable || !canRun}
         >
           {busy ? tr("setop.running") : tr("setop.run")}
         </button>
@@ -1998,6 +2016,7 @@ type FrequencyPanelProps = {
   freqInputs: string;
   freqTopN: number;
   freqStatus: "idle" | "analyzing" | "done" | "error";
+  workUnavailable: boolean;
   freqResult: FrequencyResponse | null;
   freqMessage: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
@@ -2011,6 +2030,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
   freqInputs,
   freqTopN,
   freqStatus,
+  workUnavailable,
   freqResult,
   freqMessage,
   tr,
@@ -2025,9 +2045,11 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
   return (
     <>
       <div className="button-row">
-        <input
+        <textarea
           className="path-input"
           value={freqInputs}
+          dir="ltr"
+          rows={3}
           onChange={(e) => onInputsChange(e.target.value)}
           placeholder={tr("freq.inputs_placeholder")}
           disabled={busy}
@@ -2052,7 +2074,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
           className="primary"
           type="button"
           onClick={onAnalyze}
-          disabled={busy || !hasInputs}
+          disabled={workUnavailable || !hasInputs}
         >
           {busy ? tr("freq.analyzing") : tr("freq.analyze")}
         </button>
@@ -2107,6 +2129,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
 type WordCheckerPanelProps = {
   checkerPath: string;
   checkerStatus: "idle" | "loading" | "ready" | "error";
+  workUnavailable: boolean;
   checkerWordCount: number;
   checkerWord: string;
   checkerResult: "found" | "not_found" | null;
@@ -2122,6 +2145,7 @@ type WordCheckerPanelProps = {
 const WordCheckerPanel = React.memo(function WordCheckerPanel({
   checkerPath,
   checkerStatus,
+  workUnavailable,
   checkerWordCount,
   checkerWord,
   checkerResult,
@@ -2139,15 +2163,14 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
         <input
           className="path-input"
           value={checkerPath}
+          dir="ltr"
           onChange={(e) => onPathChange(e.target.value)}
           placeholder={tr("checker.path_placeholder")}
-          disabled={checkerStatus === "loading"}
         />
         <button
           className="secondary"
           type="button"
           onClick={onPickFile}
-          disabled={checkerStatus === "loading"}
         >
           {tr("button.pick_file")}
         </button>
@@ -2155,7 +2178,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
           className="primary"
           type="button"
           onClick={onLoad}
-          disabled={checkerStatus === "loading" || !checkerPath.trim()}
+          disabled={workUnavailable || !checkerPath.trim()}
         >
           {checkerStatus === "loading" ? tr("checker.loading") : tr("checker.load")}
         </button>
@@ -2164,8 +2187,8 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
       {checkerStatus === "ready" && (
         <p className="message">{tr("checker.ready", { count: checkerWordCount })}</p>
       )}
-      {checkerMessage && checkerStatus !== "ready" && (
-        <p className="message">{checkerMessage}</p>
+      {checkerMessage && (
+        <p className="message" role="status">{checkerMessage}</p>
       )}
 
       {checkerStatus === "ready" && (
@@ -2173,6 +2196,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
           <input
             className="path-input"
             value={checkerWord}
+            dir="auto"
             onChange={(e) => onWordChange(e.target.value)}
             placeholder={tr("checker.word_placeholder")}
             onKeyDown={(e) => { if (e.key === "Enter") onCheck(); }}
@@ -2219,7 +2243,7 @@ function App() {
   const [jobState, dispatch] = React.useReducer(jobReducer, INITIAL_JOB_STATE);
   const [reportMessage, setReportMessage] = React.useState("");
   const [inputsDragActive, setInputsDragActive] = React.useState(false);
-  const [workPending, setWorkPending] = React.useState(false);
+  const [pendingOperation, setPendingOperation] = React.useState<"start" | "tool" | null>(null);
   const [updateStatus, setUpdateStatus] = React.useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] = React.useState<AvailableUpdate | null>(null);
   const [updateDownloadPct, setUpdateDownloadPct] = React.useState<number | null>(null);
@@ -2262,9 +2286,11 @@ function App() {
   const workPendingRef = React.useRef(false);
   const outputPathRevision = React.useRef(0);
   const checkerRevision = React.useRef(0);
+  const checkerQueryRevision = React.useRef(0);
   const updateHandleRef = React.useRef<Update | null>(null);
   const updateCheckingRef = React.useRef(false);
   const updateTransitionRef = React.useRef(false);
+  const updateRestartReadyRef = React.useRef(false);
   const updateAutoCheckedRef = React.useRef(false);
   const dropZoneRef = React.useRef<HTMLDivElement>(null);
   const workspaceMainRef = React.useRef<HTMLDivElement | null>(null);
@@ -2300,26 +2326,31 @@ function App() {
   }, [lastSummary]);
   const summaryTopStages = React.useMemo(() => summaryStageRows.slice(0, 3), [summaryStageRows]);
 
+  const workPending = pendingOperation !== null;
   const workUnavailable = workPending || runStatus === "running" || updateStatus === "downloading";
+  const workUnavailableRef = React.useRef(workUnavailable);
+  React.useLayoutEffect(() => { workUnavailableRef.current = workUnavailable; }, [workUnavailable]);
   const canRun = !workUnavailable && validationErrors.length === 0;
   const canCancel = runStatus === "running" && activeJobId !== null;
   const isFocusMode = runStatus === "running";
+  const exactFormLocked = isFocusMode || pendingOperation === "start";
 
-  const beginWork = React.useCallback(() => {
+  const beginWork = React.useCallback((operation: "start" | "tool" = "tool") => {
     if (workPendingRef.current || updateTransitionRef.current || runStatus === "running") return false;
     workPendingRef.current = true;
-    setWorkPending(true);
+    setPendingOperation(operation);
+    setInputsDragActive(false);
     return true;
   }, [runStatus]);
 
   const finishWork = React.useCallback(() => {
     workPendingRef.current = false;
-    setWorkPending(false);
+    setPendingOperation(null);
   }, []);
 
   const changeOutputPath = React.useCallback((outputPath: string) => {
     outputPathRevision.current += 1;
-    setForm((prev) => ({ ...prev, outputPath }));
+    setForm((prev) => prev.outputPath === outputPath ? prev : { ...prev, outputPath, allowOverwrite: false });
   }, []);
 
   const loadDefaultOutputPath = React.useCallback(() => {
@@ -2407,79 +2438,80 @@ function App() {
     const dispatchEvent = (ev: EmittedEvent) => {
       const jobId = ev.payload.job_id;
       if (typeof jobId !== "number" || !Number.isSafeInteger(jobId) || jobId <= 0) return;
-        switch (ev.topic) {
-          case "job://started": {
-            dispatch({
-              type: "event_job_started",
-              jobId,
-              message: t(localeRef.current, "message.job_started"),
-            });
-            break;
-          }
-          case "job://stage": {
-            dispatch({ type: "event_stage", jobId, stage: String(ev.payload.stage ?? "-") });
-            break;
-          }
-          case "job://progress": {
-            const p = ev.payload;
-            const snapshot: Partial<ProgressSnapshot> = {};
-            if (p.stage != null) snapshot.stage = String(p.stage);
-            if (p.files_done != null) snapshot.filesDone = Number(p.files_done);
-            if (p.files_total != null) snapshot.filesTotal = Number(p.files_total);
-            if (p.stage_items_done != null) snapshot.stageItemsDone = Number(p.stage_items_done);
-            if (p.stage_items_total != null) snapshot.stageItemsTotal = Number(p.stage_items_total);
-            snapshot.currentInputPath =
-              p.current_input_path === null || p.current_input_path === undefined
-                ? null
-                : String(p.current_input_path);
-            if (p.tokens_seen != null) snapshot.tokensSeen = Number(p.tokens_seen);
-            if (p.unique_tokens != null) snapshot.uniqueTokens = Number(p.unique_tokens);
-            if (p.duplicates != null) snapshot.duplicates = Number(p.duplicates);
-            if (p.throughput_tps != null) snapshot.throughputTps = Number(p.throughput_tps);
-            if (p.elapsed_ms != null) snapshot.elapsedMs = Number(p.elapsed_ms);
-            snapshot.etaMs =
-              p.eta_ms === null || p.eta_ms === undefined ? null : Number(p.eta_ms);
-            dispatch({ type: "event_progress", jobId, snapshot });
-            break;
-          }
-          case "job://done": {
-            dispatch({ type: "event_finished", jobId, runStatus: "done", message: t(localeRef.current, "message.done") });
-            break;
-          }
-          case "job://error": {
-            dispatch({
-              type: "event_finished",
-              jobId,
-              runStatus: "error",
-              message: t(localeRef.current, "message.error", {
-                detail: String(ev.payload.message ?? t(localeRef.current, "fallback.unknown_error")),
-              }),
-            });
-            break;
-          }
-          case "job://canceled": {
-            dispatch({ type: "event_finished", jobId, runStatus: "canceled", message: t(localeRef.current, "message.canceled") });
-            break;
-          }
-          case "job://summary": {
-            const raw = ev.payload.summary;
-            if (!raw || typeof raw !== "object") {
-              break;
-            }
-            const parsed = parseRunSummary(raw as Record<string, unknown>);
-            if (!parsed || parsed.jobId !== jobId) {
-              break;
-            }
-            dispatch({
-              type: "event_summary",
-              jobId,
-              summary: parsed,
-            });
-            break;
-          }
-          default:
-            break;
+      switch (ev.topic) {
+        case "job://started": {
+          dispatch({
+            type: "event_job_started",
+            jobId,
+            message: t(localeRef.current, "message.job_started"),
+          });
+          break;
         }
+        case "job://stage": {
+          dispatch({ type: "event_stage", jobId, stage: String(ev.payload.stage ?? "-") });
+          break;
+        }
+        case "job://progress": {
+          const p = ev.payload;
+          const snapshot: Partial<ProgressSnapshot> = {};
+          if (p.stage != null) snapshot.stage = String(p.stage);
+          if (p.files_done != null) snapshot.filesDone = Number(p.files_done);
+          if (p.files_total != null) snapshot.filesTotal = Number(p.files_total);
+          if (p.stage_items_done != null) snapshot.stageItemsDone = Number(p.stage_items_done);
+          if (p.stage_items_total != null) snapshot.stageItemsTotal = Number(p.stage_items_total);
+          snapshot.progressPpm = typeof p.progress_ppm === "number" ? p.progress_ppm : null;
+          snapshot.currentInputPath =
+            p.current_input_path === null || p.current_input_path === undefined
+              ? null
+              : String(p.current_input_path);
+          if (p.tokens_seen != null) snapshot.tokensSeen = Number(p.tokens_seen);
+          if (p.unique_tokens != null) snapshot.uniqueTokens = Number(p.unique_tokens);
+          if (p.duplicates != null) snapshot.duplicates = Number(p.duplicates);
+          if (p.throughput_tps != null) snapshot.throughputTps = Number(p.throughput_tps);
+          if (p.elapsed_ms != null) snapshot.elapsedMs = Number(p.elapsed_ms);
+          snapshot.etaMs =
+            p.eta_ms === null || p.eta_ms === undefined ? null : Number(p.eta_ms);
+          dispatch({ type: "event_progress", jobId, snapshot });
+          break;
+        }
+        case "job://done": {
+          dispatch({ type: "event_finished", jobId, runStatus: "done", message: t(localeRef.current, "message.done") });
+          break;
+        }
+        case "job://error": {
+          dispatch({
+            type: "event_finished",
+            jobId,
+            runStatus: "error",
+            message: t(localeRef.current, "message.error", {
+              detail: String(ev.payload.message ?? t(localeRef.current, "fallback.unknown_error")),
+            }),
+          });
+          break;
+        }
+        case "job://canceled": {
+          dispatch({ type: "event_finished", jobId, runStatus: "canceled", message: t(localeRef.current, "message.canceled") });
+          break;
+        }
+        case "job://summary": {
+          const raw = ev.payload.summary;
+          if (!raw || typeof raw !== "object") {
+            break;
+          }
+          const parsed = parseRunSummary(raw as Record<string, unknown>);
+          if (!parsed || parsed.jobId !== jobId) {
+            break;
+          }
+          dispatch({
+            type: "event_summary",
+            jobId,
+            summary: parsed,
+          });
+          break;
+        }
+        default:
+          break;
+      }
     };
 
     pollingRef.current = (async () => {
@@ -2500,6 +2532,7 @@ function App() {
   }, [dispatch]);
 
   React.useEffect(() => {
+    if (!isTauri()) return;
     void invoke<AppInfo>("get_app_info").then(setAppInfo).catch(() => null);
     void syncRuntimeState().catch(() => null);
     loadDefaultOutputPath();
@@ -2518,65 +2551,62 @@ function App() {
       return;
     }
 
-    let allowOverwrite = form.allowOverwrite;
-    try {
-      const exists = await invoke<boolean>("path_exists", { path: form.outputPath.trim() });
-      if (exists && !allowOverwrite) {
-        const shouldOverwrite = await confirm(
-          t(localeRef.current, "confirm.overwrite.body", { path: form.outputPath }),
-          { title: t(localeRef.current, "confirm.overwrite.title"), kind: "warning" },
-        );
-        if (!shouldOverwrite) {
-          dispatch({
-            type: "set_message",
-            message: t(localeRef.current, "message.start_canceled_by_user"),
-          });
-          return;
-        }
-        allowOverwrite = true;
-      }
-    } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.preflight_failed", { detail: String(err) }),
-      });
-      return;
-    }
+    if (!beginWork("start")) return;
+    startPendingRef.current = true;
+    const starting = t(localeRef.current, "message.starting");
+    dispatch({ type: "set_message", message: starting });
+    setReportMessage(starting);
 
-    const req = {
-      req: {
-        config: {
-          inputs: parsedInputs,
-          output: form.outputPath.trim(),
-          allowOverwrite,
-          outputSeparator: form.separator,
-          interpretSeparatorEscapes: !form.rawSeparator,
-          mode: form.mode,
-          ordering: form.ordering,
-          trim: form.trim,
-          dropEmpty: form.dropEmpty,
-          dropLengthMin: form.dropByLength ? form.dropLengthMin : null,
-          dropLengthMax: form.dropByLength ? form.dropLengthMax : null,
-          perFileStats: form.perFileStats,
-          diskBuckets: form.diskBuckets,
-          diskAlphabeticalMode: form.diskAlphabeticalMode,
-          diskRunBytes: form.diskRunBytes,
-        },
-      },
+    const config = {
+      inputs: parsedInputs,
+      output: form.outputPath.trim(),
+      outputSeparator: form.separator,
+      interpretSeparatorEscapes: !form.rawSeparator,
+      mode: form.mode,
+      ordering: form.ordering,
+      trim: form.trim,
+      dropEmpty: form.dropEmpty,
+      dropLengthMin: form.dropByLength ? form.dropLengthMin : null,
+      dropLengthMax: form.dropByLength ? form.dropLengthMax : null,
+      perFileStats: form.perFileStats,
+      diskBuckets: form.diskBuckets,
+      diskAlphabeticalMode: form.diskAlphabeticalMode,
+      diskRunBytes: form.diskRunBytes,
     };
 
     try {
-      dispatch({ type: "job_starting", message: t(localeRef.current, "message.starting") });
-      const res = await invoke<{ jobId: number }>("start_job", req);
-      dispatch({ type: "job_invoke_ok", jobId: res.jobId });
-      void pollEvents();
+      // Finish consuming any prior batch before admitting a new job. Fast jobs can publish their
+      // terminal events before the start response reaches the webview.
+      await pollingRef.current;
+      const res = await runWithOverwrite(config.output, form.allowOverwrite, localeRef.current, (allowOverwrite) =>
+        invoke<{ jobId: number }>("start_job", { req: { config: { ...config, allowOverwrite } } }),
+      );
+      if (!res) {
+        const canceled = t(localeRef.current, "message.start_canceled_by_user");
+        dispatch({ type: "set_message", message: canceled });
+        setReportMessage(canceled);
+        return;
+      }
+      dispatch({ type: "job_invoke_ok", jobId: res.jobId, message: starting });
+      setReportMessage("");
     } catch (err) {
-      dispatch({
-        type: "job_invoke_err",
-        message: t(localeRef.current, "message.start_failed", { detail: String(err) }),
-      });
+      if (commandErrorHasCategory(err, "busy") || commandErrorHasCategory(err, "job_busy")) {
+        const running = await invoke<RuntimeState>("get_runtime_state").catch(() => null);
+        if (running?.isRunning && running.activeJobId !== null) {
+          dispatch({ type: "job_invoke_ok", jobId: running.activeJobId, message: t(localeRef.current, "message.job_started") });
+          setReportMessage("");
+          return;
+        }
+      }
+      const failure = t(localeRef.current, "message.start_failed", { detail: commandErrorMessage(err) });
+      dispatch({ type: "job_invoke_err", message: failure });
+      setReportMessage(failure);
+    } finally {
+      startPendingRef.current = false;
+      finishWork();
+      pollEvents();
     }
-  }, [validationErrors, form, parsedInputs, dispatch, pollEvents]);
+  }, [beginWork, dispatch, finishWork, form, parsedInputs, pollEvents, validationErrors]);
 
   const cancelJob = React.useCallback(async () => {
     if (activeJobId === null) {
@@ -2592,7 +2622,7 @@ function App() {
     } catch (err) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.cancel_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.cancel_failed", { detail: commandErrorMessage(err) }),
       });
     }
   }, [activeJobId, dispatch]);
@@ -2620,7 +2650,7 @@ function App() {
     } catch (err) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.input_dialog_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.input_dialog_failed", { detail: commandErrorMessage(err) }),
       });
     }
   }, [mergeInputs, dispatch]);
@@ -2635,36 +2665,39 @@ function App() {
     } catch (err) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.folder_dialog_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.folder_dialog_failed", { detail: commandErrorMessage(err) }),
       });
     }
   }, [mergeInputs, dispatch]);
 
-  const onInputsDragOver = React.useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    if (runStatus === "running") {
-      return;
-    }
-    event.dataTransfer.dropEffect = "copy";
-    setInputsDragActive(true);
-  }, [runStatus]);
+  React.useEffect(() => {
+    if (!isTauri()) return;
 
-  const onInputsDragLeave = React.useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    const related = event.relatedTarget as Node | null;
-    if (related && event.currentTarget.contains(related)) {
-      return;
-    }
-    setInputsDragActive(false);
-  }, []);
+    let disposed = false;
+    const listener = getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (disposed) return;
+      const box = dropZoneRef.current?.getBoundingClientRect();
+      if (!box || workUnavailableRef.current || workPendingRef.current || payload.type === "leave") {
+        setInputsDragActive(false);
+        return;
+      }
 
-  const onInputsDrop = React.useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    if (runStatus === "running") {
-      return;
-    }
-    setInputsDragActive(false);
-    mergeInputs(extractDroppedPaths(event));
-  }, [runStatus, mergeInputs]);
+      const x = payload.position.x / window.devicePixelRatio;
+      const y = payload.position.y / window.devicePixelRatio;
+      const inside = x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+      setInputsDragActive(inside && payload.type !== "drop");
+      if (inside && payload.type === "drop") mergeInputs(payload.paths);
+    });
+
+    const cleanup = () => { void listener.then((unlisten) => unlisten()).catch(() => null); };
+    void listener.catch((error: unknown) => {
+      if (!disposed) console.error("Unable to listen for native file drops", commandErrorMessage(error));
+    });
+    return () => {
+      disposed = true;
+      cleanup();
+    };
+  }, [mergeInputs]);
 
   const pickOutputFile = React.useCallback(async () => {
     try {
@@ -2675,14 +2708,14 @@ function App() {
       if (!selected) {
         return;
       }
-      setForm((prev) => ({ ...prev, outputPath: selected }));
+      changeOutputPath(selected);
     } catch (err) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.output_dialog_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.output_dialog_failed", { detail: commandErrorMessage(err) }),
       });
     }
-  }, [form.outputPath, dispatch]);
+  }, [changeOutputPath, form.outputPath, dispatch]);
 
   const openSummaryOutput = React.useCallback(async () => {
     if (!lastSummary) {
@@ -2690,13 +2723,11 @@ function App() {
     }
     try {
       await invoke("open_output", { req: { path: lastSummary.outputPath } });
+      setReportMessage("");
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.open_output_failed", { detail: String(err) }),
-      });
+      setReportMessage(t(localeRef.current, "message.open_output_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary, dispatch]);
+  }, [lastSummary]);
 
   const openSummaryFolder = React.useCallback(async () => {
     if (!lastSummary) {
@@ -2704,13 +2735,11 @@ function App() {
     }
     try {
       await invoke("open_output_folder", { req: { path: lastSummary.outputPath } });
+      setReportMessage("");
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.open_output_folder_failed", { detail: String(err) }),
-      });
+      setReportMessage(t(localeRef.current, "message.open_output_folder_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary, dispatch]);
+  }, [lastSummary]);
 
   const copySummaryReport = React.useCallback(async () => {
     if (!lastSummary) {
@@ -2718,14 +2747,11 @@ function App() {
     }
     try {
       await navigator.clipboard.writeText(buildSummaryReport(lastSummary));
-      dispatch({ type: "set_message", message: t(localeRef.current, "message.report_copied") });
+      setReportMessage(t(localeRef.current, "message.report_copied"));
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.copy_report_failed", { detail: String(err) }),
-      });
+      setReportMessage(t(localeRef.current, "message.copy_report_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary, buildSummaryReport, dispatch]);
+  }, [lastSummary, buildSummaryReport]);
 
   const exportSummaryJson = React.useCallback(async () => {
     if (!lastSummary) {
@@ -2740,6 +2766,7 @@ function App() {
       if (!selected) {
         return;
       }
+      const { raw, ...summary } = lastSummary;
       await invoke("export_summary_json", {
         req: {
           path: selected,
@@ -2751,68 +2778,98 @@ function App() {
                 backendVersion: appInfo?.backendVersion ?? "-",
                 updateChannel: appInfo?.updateChannel ?? "stable",
               },
-              summary: lastSummary,
+              summary,
+              rawSummarySchemaVersion: 1,
+              rawSummary: raw,
             },
             null,
             2,
           ),
         },
       });
-      dispatch({ type: "set_message", message: t(localeRef.current, "message.summary_exported") });
+      setReportMessage(t(localeRef.current, "message.summary_exported"));
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.export_summary_failed", { detail: String(err) }),
-      });
+      setReportMessage(t(localeRef.current, "message.export_summary_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary, appInfo, dispatch]);
+  }, [lastSummary, appInfo]);
 
   const closeSummaryReport = React.useCallback(() => {
     dispatch({ type: "reset_summary" });
+    setReportMessage("");
   }, [dispatch]);
 
   const resetApp = React.useCallback(() => {
-    dispatch({ type: "reset_summary" });
-    dispatch({ type: "set_message", message: t(localeRef.current, "message.idle") });
+    dispatch({ type: "reset_job", message: t(localeRef.current, "message.idle") });
+    setReportMessage("");
+    setInputsDragActive(false);
+    outputPathRevision.current += 1;
     setForm(DEFAULT_FORM);
-    void resolveDefaultOutputPath()
-      .then((path) => {
-        if (path) {
-          setForm((prev) => ({ ...prev, outputPath: path }));
-        }
-      })
-      .catch(() => null);
+    loadDefaultOutputPath();
+    checkerRevision.current += 1;
+    checkerQueryRevision.current += 1;
     setCheckerPath("");
+    setLoadedCheckerPath(null);
     setCheckerStatus("idle");
     setCheckerWordCount(0);
     setCheckerWord("");
     setCheckerResult(null);
     setCheckerMessage("");
-  }, [dispatch]);
+
+    setFreqInputs("");
+    setFreqTopN(50);
+    setFreqStatus("idle");
+    setFreqResult(null);
+    setFreqMessage("");
+
+    setFuzzyInputs("");
+    setFuzzyMaxEdit(1);
+    setFuzzyOutput("");
+    setFuzzyStatus("idle");
+    setFuzzyResult(null);
+    setFuzzyMessage("");
+
+    setSetopLeft("");
+    setSetopRight("");
+    setSetopOp("diff");
+    setSetopOutput("");
+    setSetopStatus("idle");
+    setSetopResult(null);
+    setSetopMessage("");
+  }, [dispatch, loadDefaultOutputPath]);
 
   // checkForUpdates uses localeRef so it doesn't depend on tr — stable as long as appVersion is stable.
   const checkForUpdates = React.useCallback(async () => {
-    if (!appInfo?.appVersion) {
+    if (!appInfo?.appVersion || updateCheckingRef.current || updateTransitionRef.current || updateRestartReadyRef.current) {
       return;
     }
 
+    updateCheckingRef.current = true;
+    closeUpdate(updateHandleRef.current);
+    updateHandleRef.current = null;
+    setUpdaterInstallReady(false);
     setUpdateStatus("checking");
     dispatch({ type: "set_message", message: t(localeRef.current, "message.update_checking") });
 
+    let candidate: Update | null = null;
     try {
-      const update = await check();
       const current = parseSemver(appInfo.appVersion);
       if (!current) {
         throw new Error("invalid_semver");
       }
+      candidate = await check();
 
-      if (update) {
-        const latest = parseSemver(update.version);
+      if (candidate) {
+        const latest = parseSemver(candidate.version);
         if (!latest) {
           throw new Error("invalid_update_semver");
         }
         const normalizedVersion = `${latest.major}.${latest.minor}.${latest.patch}`;
         const majorUpgrade = isMajorUpgrade(latest, current);
+        if (!majorUpgrade) {
+          updateHandleRef.current = candidate;
+          candidate = null;
+        }
+        setBannerDismissed(false);
         setAvailableUpdate({
           version: normalizedVersion,
           tag: `v${normalizedVersion}`,
@@ -2842,10 +2899,10 @@ function App() {
         });
       }
     } catch (err) {
-      setUpdaterInstallReady(false);
       try {
         const fallbackUpdate = await resolveManualReleaseFallback(appInfo.appVersion);
         if (fallbackUpdate) {
+          setBannerDismissed(false);
           setAvailableUpdate(fallbackUpdate);
           setUpdateStatus("available");
           dispatch({
@@ -2864,8 +2921,11 @@ function App() {
       setAvailableUpdate(null);
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.update_check_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.update_check_failed", { detail: commandErrorMessage(err) }),
       });
+    } finally {
+      closeUpdate(candidate);
+      updateCheckingRef.current = false;
     }
   }, [appInfo?.appVersion, dispatch]);
 
@@ -2876,45 +2936,34 @@ function App() {
     } catch (err) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.open_release_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.open_release_failed", { detail: commandErrorMessage(err) }),
       });
     }
   }, [availableUpdate, dispatch]);
 
   const installAvailableUpdate = React.useCallback(async () => {
-    if (!availableUpdate) {
-      return;
-    }
-    if (availableUpdate.isMajor) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.update_major_manual_only", { version: availableUpdate.version }),
-      });
-      await openLatestReleasePage();
-      return;
-    }
-    if (!updaterInstallReady) {
-      dispatch({ type: "set_message", message: t(localeRef.current, "message.update_auto_unavailable") });
-      await openLatestReleasePage();
-      return;
-    }
-    if (runStatus === "running") {
+    const update = updateHandleRef.current;
+    if (!availableUpdate || availableUpdate.isMajor || !update || updateCheckingRef.current || updateTransitionRef.current) return;
+    if (runStatus === "running" || workPendingRef.current) {
       dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
       return;
     }
 
+    updateTransitionRef.current = true;
     try {
+      const runtime = await invoke<RuntimeState>("get_runtime_state");
+      if (runtime.isRunning) {
+        dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+        return;
+      }
+      updateHandleRef.current = null;
+      setUpdaterInstallReady(false);
       setUpdateStatus("downloading");
       setUpdateDownloadPct(0);
       dispatch({
         type: "set_message",
         message: t(localeRef.current, "message.update_installing", { version: availableUpdate.version }),
       });
-
-      const update = await check();
-      if (!update) {
-        throw new Error("updater_no_payload");
-      }
 
       let downloaded = 0;
       let contentLength = 0;
@@ -2939,6 +2988,7 @@ function App() {
         }
       });
 
+      updateRestartReadyRef.current = true;
       setUpdateStatus("ready_to_restart");
       dispatch({
         type: "set_message",
@@ -2949,23 +2999,70 @@ function App() {
       setUpdateDownloadPct(null);
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.update_install_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.update_install_failed", { detail: commandErrorMessage(err) }),
       });
       await openLatestReleasePage();
+    } finally {
+      if (updateHandleRef.current !== update) closeUpdate(update);
+      updateTransitionRef.current = false;
     }
-  }, [availableUpdate, updaterInstallReady, runStatus, dispatch, openLatestReleasePage]);
+  }, [availableUpdate, runStatus, dispatch, openLatestReleasePage]);
 
   const restartToApplyUpdate = React.useCallback(async () => {
+    if (!updateRestartReadyRef.current || updateTransitionRef.current) return;
+    if (runStatus === "running" || workPendingRef.current) {
+      dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+      return;
+    }
+    updateTransitionRef.current = true;
     try {
+      const runtime = await invoke<RuntimeState>("get_runtime_state");
+      if (runtime.isRunning) {
+        dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+        return;
+      }
       dispatch({ type: "set_message", message: t(localeRef.current, "message.update_restarting") });
       await relaunch();
     } catch (err) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.update_restart_failed", { detail: String(err) }),
+        message: t(localeRef.current, "message.update_restart_failed", { detail: commandErrorMessage(err) }),
       });
+    } finally {
+      updateTransitionRef.current = false;
     }
-  }, [dispatch]);
+  }, [dispatch, runStatus]);
+
+  React.useEffect(() => () => {
+    closeUpdate(updateHandleRef.current);
+    updateHandleRef.current = null;
+  }, []);
+
+  const dismissUpdateBanner = React.useCallback(() => {
+    if (updateTransitionRef.current || updateRestartReadyRef.current) return;
+    closeUpdate(updateHandleRef.current);
+    updateHandleRef.current = null;
+    setUpdaterInstallReady(false);
+    setBannerDismissed(true);
+  }, []);
+
+  const changeCheckerPath = React.useCallback((path: string) => {
+    checkerRevision.current += 1;
+    checkerQueryRevision.current += 1;
+    setCheckerPath(path);
+    setLoadedCheckerPath(null);
+    setCheckerStatus("idle");
+    setCheckerWordCount(0);
+    setCheckerResult(null);
+    setCheckerMessage("");
+  }, []);
+
+  const changeCheckerWord = React.useCallback((word: string) => {
+    checkerQueryRevision.current += 1;
+    setCheckerWord(word);
+    setCheckerResult(null);
+    setCheckerMessage("");
+  }, []);
 
   const pickCheckerFile = React.useCallback(async () => {
     try {
@@ -2976,44 +3073,51 @@ function App() {
       });
       if (!selected) return;
       const path = Array.isArray(selected) ? selected[0] : selected;
-      if (path) {
-        setCheckerPath(path);
-        setCheckerStatus("idle");
-        setCheckerResult(null);
-        setCheckerMessage("");
-      }
+      if (path) changeCheckerPath(path);
     } catch (err) {
-      setCheckerMessage(String(err));
+      setCheckerMessage(commandErrorMessage(err));
     }
-  }, []);
+  }, [changeCheckerPath]);
 
   const loadWordlist = React.useCallback(async () => {
     const path = checkerPath.trim();
-    if (!path) return;
+    if (!path || !beginWork()) return;
+    const revision = ++checkerRevision.current;
+    checkerQueryRevision.current += 1;
+    setLoadedCheckerPath(null);
     setCheckerStatus("loading");
     setCheckerResult(null);
     setCheckerMessage("");
     try {
       const res = await invoke<{ wordCount: number }>("load_wordlist_for_checker", { path });
+      if (revision !== checkerRevision.current) return;
       setCheckerWordCount(res.wordCount);
+      setLoadedCheckerPath(path);
       setCheckerStatus("ready");
-      setCheckerMessage(t(localeRef.current, "checker.loaded", { count: res.wordCount }));
     } catch (err) {
+      if (revision !== checkerRevision.current) return;
       setCheckerStatus("error");
-      setCheckerMessage(t(localeRef.current, "checker.load_failed", { detail: String(err) }));
+      setCheckerMessage(t(localeRef.current, "checker.load_failed", { detail: commandErrorMessage(err) }));
+    } finally {
+      finishWork();
     }
-  }, [checkerPath]);
+  }, [beginWork, checkerPath, finishWork]);
 
   const checkWord = React.useCallback(async () => {
     const word = checkerWord.trim();
-    if (!word || checkerStatus !== "ready") return;
+    if (!word || checkerStatus !== "ready" || checkerPath.trim() !== loadedCheckerPath) return;
+    const query = ++checkerQueryRevision.current;
+    setCheckerMessage("");
     try {
       const res = await invoke<{ found: boolean; wordCount: number }>("check_word", { word });
+      if (query !== checkerQueryRevision.current) return;
       setCheckerResult(res.found ? "found" : "not_found");
     } catch (err) {
-      setCheckerMessage(t(localeRef.current, "checker.check_failed", { detail: String(err) }));
+      if (query !== checkerQueryRevision.current) return;
+      setCheckerResult(null);
+      setCheckerMessage(t(localeRef.current, "checker.check_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [checkerWord, checkerStatus]);
+  }, [checkerPath, checkerStatus, checkerWord, loadedCheckerPath]);
 
   const pickFreqFiles = React.useCallback(async () => {
     try {
@@ -3031,13 +3135,13 @@ function App() {
         return existing ? `${existing}\n${joined}` : joined;
       });
     } catch (err) {
-      setFreqMessage(String(err));
+      setFreqMessage(commandErrorMessage(err));
     }
   }, []);
 
   const runFrequencyAnalysis = React.useCallback(async () => {
-    const inputs = freqInputs.split("\n").map((s) => s.trim()).filter(Boolean);
-    if (inputs.length === 0) return;
+    const inputs = parseInputs(freqInputs);
+    if (inputs.length === 0 || !beginWork()) return;
     setFreqStatus("analyzing");
     setFreqResult(null);
     setFreqMessage("");
@@ -3049,9 +3153,11 @@ function App() {
       setFreqStatus("done");
     } catch (err) {
       setFreqStatus("error");
-      setFreqMessage(t(localeRef.current, "freq.error", { detail: String(err) }));
+      setFreqMessage(t(localeRef.current, "freq.error", { detail: commandErrorMessage(err) }));
+    } finally {
+      finishWork();
     }
-  }, [freqInputs, freqTopN]);
+  }, [beginWork, finishWork, freqInputs, freqTopN]);
 
   const pickFuzzyFiles = React.useCallback(async () => {
     try {
@@ -3069,7 +3175,7 @@ function App() {
         return existing ? `${existing}\n${joined}` : joined;
       });
     } catch (err) {
-      setFuzzyMessage(String(err));
+      setFuzzyMessage(commandErrorMessage(err));
     }
   }, []);
 
@@ -3078,25 +3184,26 @@ function App() {
       const selected = await save({ filters: [{ name: "Text", extensions: ["txt", "csv"] }] });
       if (selected) setFuzzyOutput(selected);
     } catch (err) {
-      setFuzzyMessage(String(err));
+      setFuzzyMessage(commandErrorMessage(err));
     }
   }, []);
 
   const runFuzzyCluster = React.useCallback(async () => {
-    const inputs = fuzzyInputs.split("\n").map((s) => s.trim()).filter(Boolean);
-    if (!inputs.length || !fuzzyOutput.trim()) return;
+    const inputs = parseInputs(fuzzyInputs);
+    const output = fuzzyOutput.trim();
+    if (!inputs.length || !output || !beginWork()) return;
     setFuzzyStatus("running");
     setFuzzyResult(null);
     setFuzzyMessage("");
     try {
-      const res = await invoke<FuzzyClusterResult>("run_fuzzy_cluster", {
-        req: {
-          inputs,
-          output: fuzzyOutput.trim(),
-          allowOverwrite: true,
-          maxEditDistance: fuzzyMaxEdit,
-        },
-      });
+      const res = await runWithOverwrite(output, false, localeRef.current, (allowOverwrite) =>
+        invoke<FuzzyClusterResult>("run_fuzzy_cluster", { req: { inputs, output, allowOverwrite, maxEditDistance: fuzzyMaxEdit } }),
+      );
+      if (!res) {
+        setFuzzyStatus("idle");
+        setFuzzyMessage(t(localeRef.current, "message.start_canceled_by_user"));
+        return;
+      }
       setFuzzyResult(res);
       setFuzzyStatus("done");
       setFuzzyMessage(
@@ -3109,9 +3216,11 @@ function App() {
       );
     } catch (err) {
       setFuzzyStatus("error");
-      setFuzzyMessage(t(localeRef.current, "fuzzy.error", { detail: String(err) }));
+      setFuzzyMessage(t(localeRef.current, "fuzzy.error", { detail: commandErrorMessage(err) }));
+    } finally {
+      finishWork();
     }
-  }, [fuzzyInputs, fuzzyOutput, fuzzyMaxEdit]);
+  }, [beginWork, finishWork, fuzzyInputs, fuzzyOutput, fuzzyMaxEdit]);
 
   const pickSetopFiles = React.useCallback(async (side: "left" | "right") => {
     try {
@@ -3130,7 +3239,7 @@ function App() {
         return existing ? `${existing}\n${joined}` : joined;
       });
     } catch (err) {
-      setSetopMessage(String(err));
+      setSetopMessage(commandErrorMessage(err));
     }
   }, []);
 
@@ -3139,21 +3248,27 @@ function App() {
       const selected = await save({ filters: [{ name: "Text", extensions: ["txt", "csv"] }] });
       if (selected) setSetopOutput(selected);
     } catch (err) {
-      setSetopMessage(String(err));
+      setSetopMessage(commandErrorMessage(err));
     }
   }, []);
 
   const runSetOp = React.useCallback(async () => {
-    const left = setopLeft.split("\n").map((s) => s.trim()).filter(Boolean);
-    const right = setopRight.split("\n").map((s) => s.trim()).filter(Boolean);
-    if (!left.length || !setopOutput.trim()) return;
+    const left = parseInputs(setopLeft);
+    const right = parseInputs(setopRight);
+    const output = setopOutput.trim();
+    if (!left.length || !output || !beginWork()) return;
     setSetopStatus("running");
     setSetopResult(null);
     setSetopMessage("");
     try {
-      const res = await invoke<SetOpResult>("run_set_op", {
-        req: { left, right, op: setopOp, output: setopOutput.trim(), allowOverwrite: true },
-      });
+      const res = await runWithOverwrite(output, false, localeRef.current, (allowOverwrite) =>
+        invoke<SetOpResult>("run_set_op", { req: { left, right, op: setopOp, output, allowOverwrite } }),
+      );
+      if (!res) {
+        setSetopStatus("idle");
+        setSetopMessage(t(localeRef.current, "message.start_canceled_by_user"));
+        return;
+      }
       setSetopResult(res);
       setSetopStatus("done");
       setSetopMessage(
@@ -3165,9 +3280,11 @@ function App() {
       );
     } catch (err) {
       setSetopStatus("error");
-      setSetopMessage(t(localeRef.current, "setop.error", { detail: String(err) }));
+      setSetopMessage(t(localeRef.current, "setop.error", { detail: commandErrorMessage(err) }));
+    } finally {
+      finishWork();
     }
-  }, [setopLeft, setopRight, setopOp, setopOutput]);
+  }, [beginWork, finishWork, setopLeft, setopRight, setopOp, setopOutput]);
 
   const onLocaleChange = React.useCallback((l: Locale) => {
     setLocale(l);
@@ -3193,12 +3310,12 @@ function App() {
     if (!node) {
       return;
     }
-    if (isFocusMode) {
+    if (exactFormLocked) {
       node.setAttribute("inert", "");
     } else {
       node.removeAttribute("inert");
     }
-  }, [isFocusMode]);
+  }, [exactFormLocked]);
 
   // ── Render ──────────────────────────────────────────────────────────────────
 
@@ -3222,12 +3339,13 @@ function App() {
           updateDownloadPct={updateDownloadPct}
           appInfo={appInfo}
           updaterInstallReady={updaterInstallReady}
+          workUnavailable={workUnavailable}
           tr={tr}
           onInstall={() => void installAvailableUpdate()}
           onOpenRelease={() => void openLatestReleasePage()}
           onCheckForUpdates={onCheckForUpdates}
           onRestart={() => void restartToApplyUpdate()}
-          onDismiss={() => setBannerDismissed(true)}
+          onDismiss={dismissUpdateBanner}
         />
       ) : null}
 
@@ -3235,11 +3353,13 @@ function App() {
         <main className="summary-main">
           <SummaryScreen
             summary={lastSummary}
+            message={reportMessage}
             summaryBadge={summaryBadge}
             summaryTopStages={summaryTopStages}
             summaryStageRows={summaryStageRows}
             appInfo={appInfo}
             canRun={canRun}
+            workPending={workPending}
             tr={tr}
             onOpenOutput={() => void openSummaryOutput()}
             onOpenFolder={() => void openSummaryFolder()}
@@ -3256,20 +3376,19 @@ function App() {
             <div
               ref={workspaceMainRef}
               className={`workspace-main ${isFocusMode ? "workspace-main-muted" : ""}`}
-              aria-disabled={isFocusMode}
+              aria-disabled={exactFormLocked}
             >
               <InputSection
                 form={form}
                 runStatus={runStatus}
                 inputsDragActive={inputsDragActive}
+                dropZoneRef={dropZoneRef}
                 tr={tr}
                 onFormChange={setForm}
+                onOutputPathChange={changeOutputPath}
                 onPickInputFiles={() => void pickInputFiles()}
                 onPickInputFolder={() => void pickInputFolder()}
                 onPickOutputFile={() => void pickOutputFile()}
-                onDragOver={onInputsDragOver}
-                onDragLeave={onInputsDragLeave}
-                onDrop={onInputsDrop}
               />
               <div className="col-processing">
                 <ProcessingSection
@@ -3282,15 +3401,16 @@ function App() {
                   <WordCheckerPanel
                     checkerPath={checkerPath}
                     checkerStatus={checkerStatus}
+                    workUnavailable={workUnavailable}
                     checkerWordCount={checkerWordCount}
                     checkerWord={checkerWord}
                     checkerResult={checkerResult}
                     checkerMessage={checkerMessage}
                     tr={tr}
-                    onPathChange={setCheckerPath}
+                    onPathChange={changeCheckerPath}
                     onPickFile={() => void pickCheckerFile()}
                     onLoad={() => void loadWordlist()}
-                    onWordChange={setCheckerWord}
+                    onWordChange={changeCheckerWord}
                     onCheck={() => void checkWord()}
                   />
                 </section>
@@ -3300,6 +3420,7 @@ function App() {
                     freqInputs={freqInputs}
                     freqTopN={freqTopN}
                     freqStatus={freqStatus}
+                    workUnavailable={workUnavailable}
                     freqResult={freqResult}
                     freqMessage={freqMessage}
                     tr={tr}
@@ -3316,6 +3437,7 @@ function App() {
                     maxEdit={fuzzyMaxEdit}
                     outputPath={fuzzyOutput}
                     status={fuzzyStatus}
+                    workUnavailable={workUnavailable}
                     result={fuzzyResult}
                     message={fuzzyMessage}
                     tr={tr}
@@ -3335,6 +3457,7 @@ function App() {
                     op={setopOp}
                     outputPath={setopOutput}
                     status={setopStatus}
+                    workUnavailable={workUnavailable}
                     result={setopResult}
                     message={setopMessage}
                     tr={tr}

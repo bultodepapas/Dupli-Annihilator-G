@@ -108,44 +108,44 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
                 window.clear();
                 return Ok(());
             };
-                let token = if config.trim { raw.trim() } else { raw };
+            let token = if config.trim { raw.trim() } else { raw };
 
-                // Dropped tokens break the n-gram sequence — reset the window
-                // to avoid producing grams with logical gaps.
-                if config.drop_empty && token.is_empty() {
-                    window.clear();
-                    return Ok(());
-                }
-                if config.should_drop_by_length(token) {
-                    window.clear();
-                    return Ok(());
-                }
+            // Dropped tokens break the n-gram sequence — reset the window
+            // to avoid producing grams with logical gaps.
+            if config.drop_empty && token.is_empty() {
+                window.clear();
+                return Ok(());
+            }
+            if config.should_drop_by_length(token) {
+                window.clear();
+                return Ok(());
+            }
 
-                window.push_back(token.into());
-                tokens_seen += 1;
+            window.push_back(token.into());
+            tokens_seen += 1;
 
-                if window.len() == n {
-                    // Build the gram string into the reusable buffer.
-                    gram_buf.clear();
-                    // Reserve: sum of token lengths + (n-1) spaces.
-                    let cap: usize = window.iter().map(|t| t.len()).sum::<usize>() + n - 1;
-                    gram_buf.reserve(cap);
+            if window.len() == n {
+                // Build the gram string into the reusable buffer.
+                gram_buf.clear();
+                // Reserve: sum of token lengths + (n-1) spaces.
+                let cap: usize = window.iter().map(|t| t.len()).sum::<usize>() + n - 1;
+                gram_buf.reserve(cap);
 
-                    for (i, tok) in window.iter().enumerate() {
-                        if i > 0 {
-                            gram_buf.push(' ');
-                        }
-                        gram_buf.push_str(tok);
+                for (i, tok) in window.iter().enumerate() {
+                    if i > 0 {
+                        gram_buf.push(' ');
                     }
-
-                    ngrams_seen += 1;
-                    store.insert(&gram_buf);
-                    window.pop_front();
+                    gram_buf.push_str(tok);
                 }
 
-                if tokens_seen % 8_192 == 0 {
-                    ensure_not_canceled(cancel)?;
-                }
+                ngrams_seen += 1;
+                store.insert(&gram_buf);
+                window.pop_front();
+            }
+
+            if tokens_seen % 8_192 == 0 {
+                ensure_not_canceled(cancel)?;
+            }
             Ok(())
         })?;
         window.clear();

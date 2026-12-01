@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { test } from "node:test";
+import { JSDOM } from "jsdom";
+
+const assets = new URL("../dist/assets/", import.meta.url);
+const script = readFileSync(new URL(readdirSync(assets).find((name) => name.endsWith(".js")), assets), "utf8");
+const defaultPath = "/tmp/desktop-result.csv";
+const inactive = { isRunning: false, activeJobId: null };
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function until(predicate, description) {
+  const stop = Date.now() + 3_000;
+  while (Date.now() < stop) {
+    const value = predicate();
+    if (value) return value;
+    await delay(10);
+  }
+  assert.fail(description);
+}
+
+async function mount(t, commands = {}) {
+  const dom = new JSDOM("<!doctype html><html lang='en'><body><div id='root'></div></body></html>", {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const calls = [];
+  const events = [];
+  const callbacks = new Map();
+  const listeners = new Map();
+  let nextId = 1;
+  window.isTauri = true;
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: (_event, id) => {
+      listeners.delete(id);
+      callbacks.delete(id);
+    },
+  };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+    transformCallback: (callback) => {
+      const id = nextId++;
+      callbacks.set(id, callback);
+      return id;
+    },
+    unregisterCallback: (id) => callbacks.delete(id),
+    invoke: async (name, args) => {
+      calls.push({ name, args });
+      if (Object.hasOwn(commands, name)) return commands[name](args);
+      switch (name) {
+        case "get_app_info": return null;
+        case "get_runtime_state": return inactive;
+        case "next_events": return events.splice(0, args.req.maxEvents);
+        case "default_output_path": return defaultPath;
+        case "plugin:event|listen":
+          listeners.set(args.handler, args.event);
+          return args.handler;
+        case "plugin:event|unlisten": return undefined;
+        default: throw new Error("Unexpected desktop command " + name);
+      }
+    },
+  };
+  window.eval(script);
+
+  const query = (selector) => window.document.querySelector(selector);
+  const button = (text, root = window.document) =>
+    Array.from(root.querySelectorAll("button")).find((element) => element.textContent.trim() === text);
+  function enter(element, value) {
+    assert.ok(element);
+    const prototype = {
+      INPUT: window.HTMLInputElement,
+      SELECT: window.HTMLSelectElement,
+      TEXTAREA: window.HTMLTextAreaElement,
+    }[element.tagName].prototype;
+    Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, value);
+    element.dispatchEvent(new window.Event(element.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+  }
+  function nativeEvent(event, payload) {
+    for (const [id, name] of listeners) {
+      if (name === event) callbacks.get(id)?.({ event, id, payload });
+    }
+  }
+  const output = await until(() => query(".drop-zone")?.closest(".card").querySelector("input"), "input panel mounted");
+  await until(() => output.value.length > 0, "default output resolved");
+  return {
+    window, calls, events, listeners, nativeEvent, query, button, enter, output,
+    inputs: () => query(".drop-zone textarea"),
+    sent: (command) => calls.filter(({ name }) => name === command).map(({ args }) => args),
+    async startExact() {
+      enter(query(".drop-zone textarea"), "/tmp/source.txt");
+      (await until(() => {
+        const candidate = button("RUN") ?? button("RUN AGAIN") ?? button("RETRY");
+        return candidate && !candidate.disabled ? candidate : null;
+      }, "Run available")).click();
+      await until(() => query(".app-running") && !button("CANCEL").disabled, "running with usable Cancel");
+    },
+    async completeExact(id, summary = {}) {
+      events.push(
+        jobEvent("done", id),
+        jobEvent("summary", id, { summary: { job_id: id, status: "success", output_path: defaultPath, ...summary } }),
+      );
+      await until(() => query(".summary-main"), "mission report shown");
+    },
+  };
+}
+
+function jobEvent(name, id, properties = {}) {
+  return { topic: "job://" + name, payload: { job_id: id, ...properties } };
+}
+
+test("a slow start admits one run, and stale events cannot end its successor", async (t) => {
+  const start = deferred();
+  let starts = 0;
+  const app = await mount(t, {
+    start_job: () => ++starts === 1 ? start.promise : { jobId: 2 },
+    cancel_job: () => ({ acknowledged: true }),
+  });
+  app.enter(app.inputs(), "/tmp/source.txt");
+  const run = await until(() => app.button("RUN") && !app.button("RUN").disabled && app.button("RUN"), "Run enabled");
+  run.click();
+  run.click();
+  await until(() => app.sent("start_job").length === 1, "only one start sent while awaiting IPC");
+  start.resolve({ jobId: 1 });
+  await until(() => app.query(".app-running") && !app.button("CANCEL").disabled, "first job has Cancel");
+  await app.completeExact(1);
+  app.button("RUN AGAIN").click();
+  await until(() => starts === 2 && app.query(".app-running"), "second job starts");
+
+  app.events.push(
+    jobEvent("started", 1),
+    jobEvent("done", 1),
+    jobEvent("summary", 1, { summary: { job_id: 1, status: "success" } }),
+    jobEvent("stage", 2, { stage: "ReducingBuckets" }),
+    jobEvent("progress", 2, { files_done: 1, files_total: 1, stage_items_done: 2, stage_items_total: 8, progress_ppm: 250_000 }),
+  );
+  const progress = await until(() => {
+    const bar = app.query('[role="progressbar"]');
+    return bar?.getAttribute("aria-valuenow") === "25" && bar;
+  }, "bucket reduction uses bucket progress, not completed file count");
+  app.events.push(jobEvent("stage", 2, { stage: "WritingOutput" }));
+  await until(() => !progress.hasAttribute("aria-valuenow"), "writing stays indeterminate until commit");
+
+  app.button("CANCEL").click();
+  assert.deepEqual(app.sent("cancel_job").map(({ req }) => req.jobId), [2]);
+  app.events.push(
+    jobEvent("canceled", 2),
+    jobEvent("summary", 2, { summary: { job_id: 2, status: "canceled" } }),
+  );
+  await until(() => app.query(".summary-main")?.textContent.includes("Run Canceled"), "cancellation report");
+});
+
+test("overwrite requires confirmation for the latest destination and retries only that path", async (t) => {
+  const outcomes = [false, true, true];
+  const selections = ["/tmp/picked.csv"];
+  const conflict = { category: "output_exists", message: "output already exists", detail: null };
+  const app = await mount(t, {
+    "plugin:dialog|save": () => selections.shift(),
+    "plugin:dialog|confirm": () => outcomes.shift(),
+    run_fuzzy_cluster: ({ req }) => {
+      if (!req.allowOverwrite) throw conflict;
+      return { tokensSeen: 2, exactUnique: 2, clustersFound: 1, elapsedMs: 2, outputPath: req.output };
+    },
+    run_set_op: ({ req }) => {
+      if (!req.allowOverwrite) throw conflict;
+      return { tokensSeen: 2, uniqueTokens: 1, elapsedMs: 2, outputPath: req.output };
+    },
+    start_job: ({ req }) => {
+      if (!req.config.allowOverwrite) throw conflict;
+      return { jobId: 1 };
+    },
+  });
+
+  const fuzzy = app.query(".fuzzy-inputs-area");
+  const fuzzyPanel = fuzzy.closest("section");
+  const fuzzyOutput = fuzzyPanel.querySelector('input[placeholder="Output file"]');
+  app.enter(fuzzy, "/tmp/source.txt");
+  app.enter(fuzzyOutput, "/tmp/typed.csv");
+  app.button("RUN FUZZY CLUSTER").click();
+  await until(() => fuzzyPanel.textContent.includes("Start canceled"), "fuzzy refusal rendered");
+  assert.deepEqual(app.sent("run_fuzzy_cluster").map(({ req }) => [req.output, req.allowOverwrite]), [["/tmp/typed.csv", false]]);
+  app.button("PICK OUTPUT", fuzzyPanel).click();
+  await until(() => fuzzyOutput.value === "/tmp/picked.csv", "picker destination populated");
+  app.button("RUN FUZZY CLUSTER").click();
+  await until(() => fuzzyPanel.querySelector(".fuzzy-result-line"), "fuzzy retry completes");
+  assert.deepEqual(app.sent("run_fuzzy_cluster").map(({ req }) => [req.output, req.allowOverwrite]), [
+    ["/tmp/typed.csv", false], ["/tmp/picked.csv", false], ["/tmp/picked.csv", true],
+  ]);
+
+  const setop = app.query("#setop-left-inputs");
+  app.enter(setop, "/tmp/source.txt");
+  app.enter(setop.closest("section").querySelector('input[placeholder="Output file"]'), "/tmp/set.csv");
+  app.button("RUN SET OP").click();
+  await until(() => setop.closest("section").querySelector(".setop-result-line"), "set retry completes");
+  assert.deepEqual(app.sent("run_set_op").map(({ req }) => [req.output, req.allowOverwrite]), [
+    ["/tmp/set.csv", false], ["/tmp/set.csv", true],
+  ]);
+
+  outcomes.push(true);
+  await app.startExact();
+  assert.deepEqual(app.sent("start_job").map(({ req }) => req.config.allowOverwrite), [false, true]);
+  assert.deepEqual(app.sent("plugin:dialog|confirm").map(({ message }) =>
+    message.split("\n")[1]), ["/tmp/typed.csv", "/tmp/picked.csv", "/tmp/set.csv", defaultPath]);
+});
+
+test("left and right set selectors preserve multiple picks when edited", async (t) => {
+  const selections = [["/tmp/left A.txt", "/tmp/left B.txt"], ["/tmp/right A.txt", "/tmp/right B.txt"]];
+  const app = await mount(t, {
+    "plugin:dialog|open": () => selections.shift(),
+    run_set_op: () => ({ tokensSeen: 2, uniqueTokens: 1, elapsedMs: 2, outputPath: defaultPath }),
+  });
+  const left = app.query("#setop-left-inputs");
+  const right = app.query("#setop-right-inputs");
+  assert.equal(left.labels[0].textContent, "Left (A)");
+  assert.equal(right.labels[0].textContent, "Right (B)");
+  left.closest(".setop-side").querySelector("button").click();
+  await until(() => left.value === "/tmp/left A.txt\n/tmp/left B.txt", "left paths kept");
+  right.closest(".setop-side").querySelector("button").click();
+  await until(() => right.value === "/tmp/right A.txt\n/tmp/right B.txt", "right paths kept");
+  app.enter(left, left.value.replace("left A", "left edited"));
+  app.enter(right, right.value.replace("right B", "right edited"));
+  app.enter(left.closest("section").querySelector('input[placeholder="Output file"]'), defaultPath);
+  app.button("RUN SET OP").click();
+  await until(() => app.sent("run_set_op").length, "set request sent");
+  const { req } = app.sent("run_set_op")[0];
+  assert.deepEqual(Array.from(req.left), ["/tmp/left edited.txt", "/tmp/left B.txt"]);
+  assert.deepEqual(Array.from(req.right), ["/tmp/right A.txt", "/tmp/right edited.txt"]);
+});
+
+test("checker edits invalidate the loaded list and do not accept obsolete load results", async (t) => {
+  const firstLoad = deferred();
+  const app = await mount(t, {
+    "plugin:dialog|open": () => "/tmp/picked.txt",
+    load_wordlist_for_checker: ({ path }) => {
+      if (path === "/tmp/slow.txt") return firstLoad.promise;
+      if (path === "/tmp/missing.txt") throw { category: "io_error", message: "Missing wordlist", detail: null };
+      return { wordCount: 1 };
+    },
+    check_word: () => ({ found: true, wordCount: 1 }),
+  });
+  const path = app.query('input[placeholder="Path to wordlist file..."]');
+  app.enter(path, "/tmp/slow.txt");
+  app.button("LOAD").click();
+  await until(() => app.sent("load_wordlist_for_checker").length === 1, "first load pending");
+  app.enter(path, "/tmp/missing.txt");
+  firstLoad.resolve({ wordCount: 99 });
+  await until(() => app.button("LOAD") && !app.button("LOAD").disabled, "loading lock released");
+  assert.equal(app.button("CHECK"), undefined);
+  app.button("LOAD").click();
+  await until(() => path.closest("section").textContent.includes("Missing wordlist"), "structured rejection visible");
+  assert.equal(app.button("CHECK"), undefined);
+
+  app.button("PICK FILE", path.closest("section")).click();
+  await until(() => path.value === "/tmp/picked.txt", "picker updates selected path");
+  app.button("LOAD").click();
+  await until(() => app.button("CHECK"), "picker list loaded");
+  app.enter(app.query('input[placeholder="Enter a word to check..."]'), "alpha");
+  app.button("CHECK").click();
+  await until(() => app.query(".checker-found"), "checker result shown");
+  app.enter(path, "/tmp/other.txt");
+  await until(() => !app.button("CHECK"), "manual edit invalidates loaded list");
+  assert.equal(app.query(".checker-found"), null);
+  assert.equal(app.sent("check_word").length, 1);
+});
+
+test("native file drop uses Tauri paths and the drop zone at physical pixel scale", async (t) => {
+  const app = await mount(t);
+  await until(() => [...app.listeners.values()].includes("tauri://drag-drop"), "native listener registered");
+  const zone = app.query(".drop-zone");
+  zone.getBoundingClientRect = () => ({ left: 40, top: 20, right: 90, bottom: 80 });
+  Object.defineProperty(app.window, "devicePixelRatio", { value: 2 });
+  const paths = ["C:\\data\\Café notes.txt", "C:\\data\\本 and notes"];
+  app.nativeEvent("tauri://drag-drop", { paths, position: { x: 10, y: 10 } });
+  assert.equal(app.inputs().value, "");
+  app.nativeEvent("tauri://drag-drop", { paths, position: { x: 100, y: 60 } });
+  await until(() => app.inputs().value === paths.join("\n"), "native file and directory populated");
+});
+
+test("full summary export preserves Auto decisions and report actions expose errors in place", async (t) => {
+  let exportResult;
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    open_output: () => { throw { category: "io_error", message: "The output is unavailable.", detail: null }; },
+    "plugin:dialog|save": () => "/tmp/report.json",
+    export_summary_json: ({ req }) => { exportResult = JSON.parse(req.content); },
+  });
+  const diagnostics = {
+    mode: "auto",
+    mode_effective: "disk",
+    auto_available_memory_bytes: 800,
+    auto_total_memory_bytes: 1600,
+    auto_usable_memory_bytes: 500,
+    auto_safety_margin_bytes: 300,
+    auto_estimated_ram_bytes: 700,
+    auto_sample_tokens: 120,
+    auto_sample_unique_ratio: 0.7,
+    auto_sample_duplicate_ratio: 0.3,
+    auto_decision_reason: "estimated_ram_exceeds_budget",
+  };
+  await app.startExact();
+  await app.completeExact(1, diagnostics);
+  app.button("OPEN OUTPUT").click();
+  await until(() => app.query(".summary-action-message")?.textContent.includes("The output is unavailable."), "report open error rendered");
+  app.button("EXPORT JSON").click();
+  await until(() => exportResult, "report forwarded to JSON writer");
+  assert.equal(exportResult.summary.jobId, 1);
+  assert.equal(exportResult.summary.outputPath, defaultPath);
+  assert.equal(exportResult.summary.modeEffective, "disk");
+  assert.equal(exportResult.rawSummarySchemaVersion, 1);
+  assert.deepEqual(exportResult.rawSummary, { job_id: 1, status: "success", output_path: defaultPath, ...diagnostics });
+  assert.match(app.query(".summary-main").textContent, /MISSION REPORT/);
+});
+
+test("install uses its approved handle and restart is blocked during a subsequent job", async (t) => {
+  let checks = 0;
+  const app = await mount(t, {
+    get_app_info: () => ({ appName: "Dupli", appVersion: "2.9.11", backendVersion: "2.9.11", updateChannel: "stable" }),
+    "plugin:updater|check": () => ++checks === 1
+      ? { rid: 11, currentVersion: "2.9.11", version: "2.9.12" }
+      : { rid: 22, currentVersion: "2.9.11", version: "3.0.0" },
+    "plugin:updater|download_and_install": () => undefined,
+    "plugin:resources|close": () => undefined,
+    "plugin:process|restart": () => undefined,
+    start_job: () => ({ jobId: 1 }),
+  });
+  app.button("CHECK UPDATES").click();
+  (await until(() => app.button("INSTALL UPDATE"), "minor update offered")).click();
+  await until(() => app.button("RESTART TO APPLY"), "approved update installed");
+  assert.equal(checks, 1);
+  assert.deepEqual(app.sent("plugin:updater|download_and_install").map(({ rid }) => rid), [11]);
+  await until(() => app.sent("plugin:resources|close").some(({ rid }) => rid === 11), "approved handle released");
+  await app.startExact();
+  assert.equal(app.button("RESTART TO APPLY").disabled, true);
+  app.button("RESTART TO APPLY").click();
+  assert.equal(app.sent("plugin:process|restart").length, 0);
+  await app.completeExact(1);
+  app.button("RESTART TO APPLY").click();
+  await until(() => app.sent("plugin:process|restart").length === 1, "idle restart allowed");
+});
+
+test("locale updates HTML semantics and reset clears tools without overwriting a typed destination", async (t) => {
+  let pendingDefault = null;
+  const app = await mount(t, {
+    default_output_path: () => pendingDefault ? pendingDefault.promise : defaultPath,
+    run_frequency_analysis: () => ({ tokensSeen: 3, uniqueTokens: 1, entries: [{ token: "alpha", count: 3 }] }),
+    start_job: () => ({ jobId: 1 }),
+  });
+  const locale = app.window.document.querySelector("header select");
+  app.enter(locale, "ar");
+  await until(() => app.window.document.documentElement.lang === "ar", "doc language Arabic");
+  assert.equal(app.window.document.documentElement.dir, "rtl");
+  assert.equal(app.inputs().dir, "ltr");
+  app.enter(locale, "ur");
+  await until(() => app.window.document.documentElement.lang === "ur", "doc language Urdu");
+  assert.equal(app.window.document.documentElement.dir, "rtl");
+  app.enter(locale, "en");
+  await until(() => app.window.document.documentElement.dir === "ltr", "doc direction restored");
+
+  const frequency = app.button("ANALYZE").closest("section");
+  app.enter(frequency.querySelector("textarea"), "/tmp/alpha.txt");
+  app.button("ANALYZE").click();
+  await until(() => frequency.textContent.includes("1 unique"), "prior tool result displayed");
+  await app.startExact();
+  await app.completeExact(1);
+  pendingDefault = deferred();
+  app.button("RESET").click();
+  await until(() => app.inputs(), "fresh form displayed");
+  const output = app.query(".drop-zone").closest(".card").querySelector("input");
+  app.enter(output, "/tmp/typed-before-default.csv");
+  pendingDefault.resolve("/tmp/stale-default.csv");
+  await delay(30);
+  assert.equal(output.value, "/tmp/typed-before-default.csv");
+  assert.equal(app.inputs().value, "");
+  assert.equal(app.button("ANALYZE").closest("section").querySelector("textarea").value, "");
+  assert.ok(!app.button("ANALYZE").closest("section").textContent.includes("1 unique"));
+  assert.ok(app.button("RUN"));
+});

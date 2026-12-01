@@ -32,7 +32,11 @@ impl AppState {
         &self,
         operation: impl FnOnce(&BackendService) -> Result<T, CommandError> + Send + 'static,
     ) -> Result<T, CommandError> {
-        if self.processing.swap(true, Ordering::Acquire) {
+        if self
+            .processing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(CommandError {
                 category: "busy".into(),
                 message: "Another desktop operation is already running.".into(),
@@ -93,7 +97,9 @@ async fn start_job(
     state: tauri::State<'_, AppState>,
     req: StartJobRequest,
 ) -> Result<StartJobResponse, CommandError> {
-    state.run_background(move |backend| backend.start_job(req)).await
+    state
+        .run_background(move |backend| backend.start_job(req))
+        .await
 }
 
 #[tauri::command]
@@ -198,7 +204,9 @@ async fn run_set_op(
     state: tauri::State<'_, AppState>,
     req: SetOpRequest,
 ) -> Result<SetOpResponse, CommandError> {
-    state.run_background(move |backend| backend.run_set_op(req)).await
+    state
+        .run_background(move |backend| backend.run_set_op(req))
+        .await
 }
 
 #[tauri::command]
@@ -227,11 +235,8 @@ fn open_path_with_default_app(path: &str) -> Result<(), String> {
     open::that(path).map_err(|e| format!("failed to open '{}': {e}", path))
 }
 
-fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+fn with_app_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             start_job,
@@ -251,6 +256,16 @@ fn main() {
             run_set_op,
             run_fuzzy_cluster
         ])
+}
+
+fn main() {
+    with_app_commands(tauri::Builder::default())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .run(tauri::generate_context!())
         .expect("failed to run tauri app");
 }
+
+#[cfg(test)]
+mod tests;

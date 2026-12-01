@@ -83,6 +83,18 @@ for (const file of tomlFiles) {
   updateTomlVersion(file);
 }
 
+// Registry versions and checksums stay pinned in both independent Cargo workspaces.
+const localNames = new Set(tomlFiles.map(file => /^name\s*=\s*"([^"]+)"/m.exec(read(file))[1]));
+for (const file of ["Cargo.lock", "apps/desktop/src-tauri/Cargo.lock"]) {
+  const blocks = read(file).split(/(?=^\[\[package\]\]$)/m);
+  const updated = blocks.map(block => {
+    const name = /^name = "([^"]+)"/m.exec(block)?.[1];
+    if (!localNames.has(name) || /^source = /m.test(block)) return block;
+    return block.replace(/^version = "[^"]+"/m, `version = "${targetVersion}"`);
+  });
+  write(file, updated.join(""));
+}
+
 const readmePath = "README.md";
 const readmeRaw = read(readmePath);
 const readmeNext = readmeRaw.replace(/example: `v\d+\.\d+\.\d+`/g, `example: \`v${targetVersion}\``);
@@ -95,8 +107,3 @@ console.log("Updated files:");
 for (const file of [...jsonFiles, ...tomlFiles, readmePath]) {
   console.log(`- ${file}`);
 }
-console.log("Next steps:");
-console.log("1) npm --prefix apps/desktop install --package-lock-only");
-console.log("2) cargo test --workspace --locked || cargo test --workspace");
-console.log(`3) git commit -am "chore(release): prepare v${targetVersion}"`);
-console.log(`4) git tag -a v${targetVersion} -m "Release v${targetVersion}"`);

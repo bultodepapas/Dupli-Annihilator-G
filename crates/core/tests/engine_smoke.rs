@@ -23,6 +23,7 @@ fn make_cfg(
         inputs: vec![input_path],
         output: output_path,
         output_separator: ",".to_string(),
+        allow_overwrite: true,
         mode,
         ordering,
         trim: true,
@@ -436,4 +437,77 @@ fn disk_globalperfect_accepts_non_utf8_input_lossy() {
 
     let out = fs::read_to_string(output).expect("read output");
     assert_eq!(out, format!("a|b|\u{FFFD}"));
+}
+
+#[test]
+fn exact_strategies_preserve_bom_inside_a_token_after_the_file_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    fs::write(&input, "\u{feff}initial\n \u{feff}word,word,\u{feff}word").unwrap();
+    let expected = BTreeSet::from(["initial", "word", "\u{feff}word"]);
+    for (mode, order, strategy) in [
+        (
+            Mode::Ram,
+            OutputOrdering::PreserveFirstSeen,
+            DiskAlphabeticalMode::FastBucketLocal,
+        ),
+        (
+            Mode::Disk,
+            OutputOrdering::PreserveFirstSeen,
+            DiskAlphabeticalMode::FastBucketLocal,
+        ),
+        (
+            Mode::Disk,
+            OutputOrdering::Alphabetical,
+            DiskAlphabeticalMode::GlobalPerfect,
+        ),
+    ] {
+        let output = dir.path().join("out.txt");
+        let mut config = make_cfg(input.clone(), output.clone(), mode, order);
+        config.disk_alphabetical_mode = strategy;
+        let stats = run(&config, NoProgress).unwrap();
+        let text = fs::read_to_string(output).unwrap();
+        let tokens = text.split(',').collect::<Vec<_>>();
+        assert_eq!(tokens.len() as u64, stats.unique_tokens);
+        assert_eq!(tokens.into_iter().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(stats.duplicates, 1);
+        assert_eq!(stats.output_bytes, text.len() as u64);
+    }
+}
+
+struct CancelOnStage {
+    stage: &'static str,
+    token: CancellationToken,
+}
+
+impl ProgressSink for CancelOnStage {
+    fn on_event(&self, event: ProgressEvent) {
+        if matches!(event, ProgressEvent::Stage(stage) if stage == self.stage) {
+            self.token.cancel();
+        }
+    }
+}
+
+#[test]
+fn cancellation_at_small_global_merge_preserves_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.txt");
+    fs::write(&input, "third,first,second").unwrap();
+    fs::write(&output, "previous output").unwrap();
+    let mut config = make_cfg(
+        input,
+        output.clone(),
+        Mode::Disk,
+        OutputOrdering::Alphabetical,
+    );
+    config.disk_alphabetical_mode = DiskAlphabeticalMode::GlobalPerfect;
+    let token = CancellationToken::new();
+    let sink = CancelOnStage {
+        stage: "MergingRuns",
+        token: token.clone(),
+    };
+    let error = run_with_control(&config, sink, token).unwrap_err();
+    assert!(is_canceled_error(&error));
+    assert_eq!(fs::read_to_string(output).unwrap(), "previous output");
 }

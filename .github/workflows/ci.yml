@@ -1,65 +1,43 @@
 name: ci
-
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   rust-tests:
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_NET_RETRY: 10
-      CARGO_HTTP_MULTIPLEXING: false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Verify real-corpus harness
-        shell: bash
-        run: bash scripts/ci/verify-real-corpus-harness.sh
-
-      - name: Run workspace tests (with retry)
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            echo "cargo test attempt ${attempt}/3"
-            if cargo test --workspace --locked; then
-              echo "cargo test passed on attempt ${attempt}"
-              exit 0
-            fi
-            if [ "${attempt}" -lt 3 ]; then
-              echo "cargo test failed on attempt ${attempt}; retrying in 15s..."
-              sleep 15
-            fi
-          done
-          echo "cargo test failed after 3 attempts."
-          exit 1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - run: cargo test --workspace --locked
+      - name: Test native desktop bridge
+        if: runner.os == 'macOS'
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   desktop-frontend:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: '20'
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
-
-      - name: Install frontend dependencies
-        run: npm ci --prefix apps/desktop
-
-      - name: Build frontend
-        run: npm run build --prefix apps/desktop
+      - run: npm ci --prefix apps/desktop
+      - run: npm test --prefix apps/desktop
+      - run: node --test scripts/release/updater-assets.test.mjs
+      - run: bash scripts/ci/verify-release-consistency.sh
+      - run: bash scripts/ci/verify-real-corpus-harness.sh

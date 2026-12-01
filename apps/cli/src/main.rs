@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{ArgAction, Parser, ValueEnum};
 use dedupe_backend::{
     ApiDiskAlphabeticalMode, ApiMode, ApiOrdering, BackendJobEvent, BackendService,
-    CancelJobRequest, StartJobConfig, StartJobRequest,
+    CancelJobRequest, StartJobConfig,
 };
 use std::path::PathBuf;
 use std::sync::{
@@ -94,19 +94,23 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    {
+        let cancel_requested = Arc::clone(&cancel_requested);
+        ctrlc::set_handler(move || {
+            cancel_requested.store(true, AtomicOrdering::Release);
+        })
+        .context("failed to install Ctrl+C handler")?;
+    }
 
     let backend = BackendService::new();
     let start = backend
-        .start_job(StartJobRequest {
-            config: StartJobConfig {
-                inputs: cli
-                    .inputs
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect(),
-                output: cli.output.to_string_lossy().to_string(),
+        .start_job_native(
+            StartJobConfig {
+                inputs: cli.inputs,
+                output: cli.output,
                 allow_overwrite: cli.overwrite,
-                output_separator: cli.separator.clone(),
+                output_separator: cli.separator,
                 interpret_separator_escapes: !cli.raw_separator,
                 mode: map_mode(cli.mode),
                 ordering: map_ordering(cli.ordering),
@@ -119,18 +123,16 @@ fn main() -> Result<()> {
                 disk_run_bytes: cli.disk_run_bytes,
                 per_file_stats: false,
             },
-        })
-        .map_err(|e| anyhow!("failed to start job [{}]: {}", e.category, e.message))?;
+            || cancel_requested.load(AtomicOrdering::Acquire),
+        )
+        .map_err(|e| {
+            if e.category == "canceled" {
+                anyhow!(e.message)
+            } else {
+                anyhow!("failed to start job [{}]: {}", e.category, e.message)
+            }
+        })?;
     let job_id = start.job_id;
-
-    let cancel_requested = Arc::new(AtomicBool::new(false));
-    {
-        let cancel_requested = Arc::clone(&cancel_requested);
-        ctrlc::set_handler(move || {
-            cancel_requested.store(true, AtomicOrdering::Release);
-        })
-        .context("failed to install Ctrl+C handler")?;
-    }
 
     let mut sent_cancel = false;
     let mut terminal_outcome: Option<TerminalOutcome> = None;
@@ -155,6 +157,16 @@ fn main() -> Result<()> {
             BackendJobEvent::Stage { stage, .. } => {
                 if !cli.quiet {
                     eprintln!("[stage] {stage}");
+                }
+            }
+            BackendJobEvent::Plan {
+                mode_effective,
+                ordering,
+                ordering_effective,
+                ..
+            } => {
+                if !cli.quiet {
+                    eprintln!("[plan] mode={mode_effective} requested_order={ordering} effective_order={ordering_effective}");
                 }
             }
             BackendJobEvent::Progress {
@@ -210,6 +222,11 @@ fn main() -> Result<()> {
                         summary.uniq_pct,
                         summary.output_bytes
                     );
+                }
+                if !cli.quiet {
+                    for warning in &summary.warnings {
+                        eprintln!("[warning] {warning}");
+                    }
                 }
 
                 match terminal_outcome.take() {

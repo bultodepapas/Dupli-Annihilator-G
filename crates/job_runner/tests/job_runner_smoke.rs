@@ -11,6 +11,7 @@ fn make_ram_config(input: std::path::PathBuf, output: std::path::PathBuf) -> Con
     Config {
         inputs: vec![input],
         output,
+        allow_overwrite: true,
         output_separator: ",".to_string(),
         mode: Mode::Ram,
         ordering: OutputOrdering::PreserveFirstSeen,
@@ -29,6 +30,7 @@ fn make_disk_config(input: std::path::PathBuf, output: std::path::PathBuf) -> Co
     Config {
         inputs: vec![input],
         output,
+        allow_overwrite: true,
         output_separator: "\n".to_string(),
         mode: Mode::Disk,
         ordering: OutputOrdering::Alphabetical,
@@ -134,6 +136,7 @@ fn start_job_emits_done_terminal_event() {
                 JobEvent::Error {
                     job_id: id,
                     message,
+                    ..
                 } if id == job_id => {
                     panic!("unexpected error: {message}")
                 }
@@ -184,6 +187,7 @@ fn cancel_job_emits_canceled_terminal_event() {
                 JobEvent::Error {
                     job_id: id,
                     message,
+                    ..
                 } if id == job_id => {
                     panic!("unexpected error after cancellation: {message}")
                 }
@@ -261,6 +265,8 @@ fn done_job_emits_summary_with_actionable_metrics() {
             assert_eq!(summary.mode, "ram");
             assert_eq!(summary.mode_effective, "ram");
             assert_eq!(summary.ordering, "preserve_first_seen");
+            assert_eq!(summary.ordering_effective, "preserve_first_seen");
+            assert!(summary.core_pipeline_ms.unwrap() <= summary.elapsed_ms);
             assert_eq!(summary.output_separator_raw, ",");
             assert_eq!(summary.output_separator_preview, ",");
             assert_eq!(summary.auto_decision_reason, None);
@@ -269,6 +275,32 @@ fn done_job_emits_summary_with_actionable_metrics() {
     }
 
     assert!(saw_summary, "missing summary event");
+}
+
+#[test]
+fn post_scan_error_summary_retains_partial_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    let output = dir.path().join("missing").join("result.txt");
+    fs::write(&input, b"one two one").unwrap();
+    let manager = JobManager::new();
+    let id = manager.start_job(make_ram_config(input, output)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(JobEvent::Summary { job_id, summary }) =
+            manager.next_event_timeout(Duration::from_millis(100))
+        {
+            assert_eq!(job_id, id);
+            assert_eq!(summary.status, RunTerminalStatus::Error);
+            assert_eq!(summary.files_done, 1);
+            assert_eq!(summary.tokens_seen, 3);
+            assert_eq!(summary.unique_tokens, 2);
+            assert_eq!(summary.duplicates, 1);
+            assert_eq!(summary.output_bytes, 0);
+            return;
+        }
+    }
+    panic!("missing Error summary");
 }
 
 #[test]
@@ -374,6 +406,7 @@ fn extracting_text_progress_is_monotonic_and_clears_current_path() {
             JobEvent::Error {
                 job_id: id,
                 message,
+                ..
             } if id == job_id => panic!("unexpected error: {message}"),
             JobEvent::Canceled { job_id: id } if id == job_id => {
                 panic!("unexpected canceled event")

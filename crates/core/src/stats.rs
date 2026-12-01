@@ -47,8 +47,8 @@ pub struct Stats {
     pub core_elapsed: Duration,
     pub output_bytes: u64,
     pub mode_effective: Option<Mode>,
-    /// PDFs that failed to extract, collected as `(path, error_message)`.
-    /// The job continues without them; they are surfaced as warnings in the summary.
+    /// PDF and EPUB files that failed to extract, collected as `(path, error_message)`.
+    /// When extraction can continue, these failures are warnings in the summary.
     pub failed_pdfs: Vec<(PathBuf, String)>,
     /// Per-file breakdown. `None` when `Config::per_file_stats` is `false`
     /// or when running in Disk mode (not supported).

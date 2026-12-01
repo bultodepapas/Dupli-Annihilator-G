@@ -15,7 +15,7 @@ impl WordChecker {
             .with_context(|| format!("cannot open wordlist: {}", path.display()))?;
         let mut words: HashSet<Box<str>, RandomState> = HashSet::with_hasher(RandomState::new());
         scan_tokens(file, &NoCancel, |token| {
-            words.get_or_insert_with(token, Box::<str>::from);
+            words.get_or_insert_with(token, |token| token.into());
             Ok(())
         })?;
         Ok(Self { words })

@@ -159,16 +159,24 @@ pub(crate) fn resolve_rich_inputs<P: ProgressSink, C: CancelCheck>(
 }
 
 fn failure_details(failures: &[(PathBuf, String)]) -> String {
-    failures.iter().map(|(path, message)| format!("{}: {}", path.display(), message))
-        .collect::<Vec<_>>().join("; ")
+    failures
+        .iter()
+        .map(|(path, message)| format!("{}: {}", path.display(), message))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 pub(crate) fn resolve_analysis_inputs<P: ProgressSink, C: CancelCheck>(
-    config: &Config, progress: &P, cancel: &C,
+    config: &Config,
+    progress: &P,
+    cancel: &C,
 ) -> anyhow::Result<RichInputResolution> {
     let resolution = resolve_rich_inputs(config, progress, cancel)?;
     if !resolution.failures.is_empty() {
-        anyhow::bail!("incomplete input for analysis: {}", failure_details(&resolution.failures));
+        anyhow::bail!(
+            "incomplete input for analysis: {}",
+            failure_details(&resolution.failures)
+        );
     }
     Ok(resolution)
 }
@@ -241,10 +249,18 @@ fn process_rich_input_task<P: ProgressSink, C: CancelCheck>(
     ensure_not_canceled(cancel)?;
     reporter.started(&task.path)?;
 
-    let extraction = match task.kind {
+    // A parser can unwind on an unsupported document. Each task exclusively owns
+    // its parser and temporary file, so the other inputs can still be processed.
+    let extraction = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task.kind {
         RichInputKind::Pdf => pdf_reader::pdf_to_temp_text(&task.path, cancel),
         RichInputKind::Epub => epub_reader::epub_to_temp_text(&task.path, cancel),
-    };
+    }))
+    .unwrap_or_else(|_| {
+        Err(anyhow!(
+            "document parser failed while reading {}",
+            task.path.display()
+        ))
+    });
 
     let outcome = match extraction {
         Ok(temp_file) => RichInputOutcome {
@@ -282,11 +298,16 @@ fn rich_input_worker_count(tasks: &[RichInputTask]) -> usize {
     let bounded = available.saturating_sub(1).clamp(1, MAX_RICH_INPUT_WORKERS);
     // Compressed documents can expand substantially in the parsers. This is a
     // concurrency estimate, not a bound on the memory used by one document.
-    let largest = tasks.iter().filter_map(|task| task.path.metadata().ok())
-        .map(|meta| meta.len()).max().unwrap_or(0);
+    let largest = tasks
+        .iter()
+        .filter_map(|task| task.path.metadata().ok())
+        .map(|meta| meta.len())
+        .max()
+        .unwrap_or(0);
     let per_worker = largest.saturating_mul(8).max(64 * 1024 * 1024);
     let mut system = sysinfo::System::new();
     system.refresh_memory();
-    let memory_workers = (system.available_memory() / 2 / per_worker).clamp(1, MAX_RICH_INPUT_WORKERS as u64);
+    let memory_workers =
+        (system.available_memory() / 2 / per_worker).clamp(1, MAX_RICH_INPUT_WORKERS as u64);
     total_rich.min(bounded).min(memory_workers as usize)
 }

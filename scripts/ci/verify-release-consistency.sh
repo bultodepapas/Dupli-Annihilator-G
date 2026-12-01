@@ -1,72 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT_DIR"
-
-TAG_INPUT="${1:-}"
-
-extract_toml_version() {
-  local file="$1"
-  local value
-  value="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$file" | head -n1)"
-  if [[ -z "$value" ]]; then
-    echo "Failed to read version from $file" >&2
-    exit 1
-  fi
-  printf '%s' "$value"
+cd "$(git rev-parse --show-toplevel)"
+node --input-type=module - "${1:-}" <<'NODE'
+import {readFileSync} from "node:fs";
+const text = path => readFileSync(path, "utf8");
+const json = path => JSON.parse(text(path));
+const base = json("apps/desktop/package.json").version;
+if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(base)) throw Error("Invalid version " + base);
+function check(source, value) {
+  if (value !== base) throw Error(`${source} has ${value}, expected ${base}`);
 }
-
-DESKTOP_UI_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
-TAURI_CONF_VERSION="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
-TAURI_CRATE_VERSION="$(extract_toml_version "apps/desktop/src-tauri/Cargo.toml")"
-CORE_CRATE_VERSION="$(extract_toml_version "crates/core/Cargo.toml")"
-JOB_RUNNER_CRATE_VERSION="$(extract_toml_version "crates/job_runner/Cargo.toml")"
-BACKEND_CRATE_VERSION="$(extract_toml_version "crates/backend/Cargo.toml")"
-CLI_CRATE_VERSION="$(extract_toml_version "apps/cli/Cargo.toml")"
-
-declare -A VERSIONS=(
-  ["apps/desktop/package.json"]="$DESKTOP_UI_VERSION"
-  ["apps/desktop/src-tauri/tauri.conf.json"]="$TAURI_CONF_VERSION"
-  ["apps/desktop/src-tauri/Cargo.toml"]="$TAURI_CRATE_VERSION"
-  ["crates/core/Cargo.toml"]="$CORE_CRATE_VERSION"
-  ["crates/job_runner/Cargo.toml"]="$JOB_RUNNER_CRATE_VERSION"
-  ["crates/backend/Cargo.toml"]="$BACKEND_CRATE_VERSION"
-  ["apps/cli/Cargo.toml"]="$CLI_CRATE_VERSION"
-)
-
-BASE_VERSION="$DESKTOP_UI_VERSION"
-SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
-
-if [[ ! "$BASE_VERSION" =~ $SEMVER_RE ]]; then
-  echo "Desktop UI version '$BASE_VERSION' is not strict semver (X.Y.Z)." >&2
-  exit 1
-fi
-
-for file in "${!VERSIONS[@]}"; do
-  version="${VERSIONS[$file]}"
-  if [[ "$version" != "$BASE_VERSION" ]]; then
-    echo "Version mismatch: $file=$version, expected $BASE_VERSION" >&2
-    exit 1
-  fi
-  if [[ ! "$version" =~ $SEMVER_RE ]]; then
-    echo "Invalid semver in $file: '$version'" >&2
-    exit 1
-  fi
-done
-
-if [[ -n "$TAG_INPUT" ]]; then
-  TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
-  if [[ ! "$TAG_INPUT" =~ $TAG_RE ]]; then
-    echo "Tag '$TAG_INPUT' is invalid. Expected format: vX.Y.Z" >&2
-    exit 1
-  fi
-
-  EXPECTED_TAG="v$BASE_VERSION"
-  if [[ "$TAG_INPUT" != "$EXPECTED_TAG" ]]; then
-    echo "Tag/version mismatch: tag=$TAG_INPUT, expected=$EXPECTED_TAG" >&2
-    exit 1
-  fi
-fi
-
-echo "Release consistency check passed for version $BASE_VERSION"
+const npm = json("apps/desktop/package-lock.json");
+check("npm lock version", npm.version);
+check("npm lock root package", npm.packages[""].version);
+check("tauri.conf.json", json("apps/desktop/src-tauri/tauri.conf.json").version);
+const entries = new Map();
+for (const dir of ["apps/cli", "crates/core", "crates/job_runner", "crates/backend", "apps/desktop/src-tauri"]) {
+  const manifest = text(dir + "/Cargo.toml").split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0] ?? "";
+  const name = /^name\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
+  if (!name) throw Error("Missing package in " + dir);
+  check(dir, /^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1]);
+  entries.set(dir, name);
+}
+for (const [lock, omitted] of [["Cargo.lock", "apps/desktop/src-tauri"], ["apps/desktop/src-tauri/Cargo.lock", "apps/cli"]]) {
+  const blocks = text(lock).split(/^\[\[package\]\]\s*$/m).slice(1).filter(b => !/^source\s*=/m.test(b));
+  for (const [dir, name] of entries) {
+    if (dir === omitted) continue;
+    const matches = blocks.filter(b => /^name = "([^"]+)"/m.exec(b)?.[1] === name);
+    if (matches.length !== 1) throw Error(`Missing or duplicate ${name} in ${lock}`);
+    check(lock + " " + name, /^version = "([^"]+)"/m.exec(matches[0])?.[1]);
+  }
+}
+const tag = process.argv[2];
+if (tag && tag !== "v" + base) throw Error("Version mismatch with tag " + tag);
+console.log("Release versions agree at " + base);
+NODE

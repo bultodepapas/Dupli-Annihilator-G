@@ -38,8 +38,9 @@ Given one or more plain-text input files, the engine must:
 
 ### 4.1 Input Contract
 
-- Supported input: plain-text files (`.txt`, simple `.csv`, equivalent text files) and PDF documents (`.pdf`).
-- PDF inputs are transparently extracted to plain text before entering the tokenization pipeline. The extraction phase is surfaced as an `ExtractingPdf` progress stage. Scanned-image PDFs (no embedded text layer) will produce an empty token stream.
+- Supported input: plain-text files (`.txt`, simple `.csv`, equivalent text files) and rich documents (`.pdf` and `.epub`).
+- PDF and EPUB extraction emits the `ExtractingText` progress stage. PDF pages and EPUB spine chapters contribute text in reading order. Image-only PDFs can produce a valid empty stream.
+- Exact deduplication records a warning for each unreadable document in a mixed batch and fails when all documents are unreadable. Frequency, fuzzy, n-gram and set analyses require successful extraction of every supplied rich document.
 - Multiple files are processed as one logical stream (in configured file order).
 - Input sources are treated as uncontrolled and heterogeneous.
 
@@ -48,7 +49,7 @@ Given one or more plain-text input files, the engine must:
   - `char::is_whitespace()` domain,
   - `,`,
   - `;`.
-- Tokenization is Unicode-safe and operates on valid UTF-8 character boundaries.
+- The scanner reads fixed-size byte buffers, strips an initial UTF-8 BOM and replaces invalid UTF-8 with the Unicode replacement character. A decoded token above 16 MiB ends the job with an error. Long lines containing ordinary tokens stream across buffer boundaries.
 
 ### 4.3 Normalization Contract
 - `trim`: optional, default ON.
@@ -63,6 +64,7 @@ Given one or more plain-text input files, the engine must:
 ### 4.5 Output Contract
 - Output is a sequence of unique tokens joined by `output_separator`.
 - `output_separator` is an arbitrary string (already interpreted before reaching core).
+- The engine stages output on the destination filesystem and publishes it after successful processing. An existing result requires overwrite authorization at the CLI and desktop boundaries.
 - No trailing separator is written.
 - No extra line breaks are inserted beyond separator content.
 
@@ -83,12 +85,12 @@ Given one or more plain-text input files, the engine must:
 ### 5.2 Validation Rules
 - `inputs` must not be empty.
 - `output_separator` must not be empty.
-- If `mode=Disk`:
-  - `disk_buckets >= 8`.
+- Both Disk and Auto validate the disk parameters.
+  - `8 <= disk_buckets <= 4096`.
   - `disk_run_bytes >= 1_000_000` bytes.
 
 ### 5.3 V1 Defaults
-- `mode = Ram`
+- `mode = Auto`
 - `mode_auto_behavior_v1 = HostAwareHeuristic`
 - `ordering = PreserveFirstSeen`
 - `output_separator_default = "\n"`
@@ -96,7 +98,7 @@ Given one or more plain-text input files, the engine must:
 - `drop_empty = true`
 - `disk_buckets = 256`
 - `disk_alphabetical_mode = FastBucketLocal`
-- `disk_run_bytes = 256MB` (512MB on stronger hardware)
+- `disk_run_bytes = 256 MiB`
 
 ## 6) Operating Modes and Ordering
 
@@ -106,7 +108,7 @@ Given one or more plain-text input files, the engine must:
 - `Auto` (V1): host-aware heuristic choosing between `Ram` and `Disk`.
 
 ### 6.2 Ordering
-- `PreserveFirstSeen`: preserve first accepted appearance order.
+- `PreserveFirstSeen`: RAM preserves first accepted appearance globally. Bucket Disk preserves it within each bucket and reports that limitation in the summary.
 - `Alphabetical`: deterministic lexical order by UTF-8 bytes.
 - `UnorderedFast`: no ordering guarantee, maximize throughput.
 
@@ -126,8 +128,8 @@ Given one or more plain-text input files, the engine must:
 1. Initialize RAM store based on ordering:
    - stable store for `PreserveFirstSeen`/`Alphabetical`,
    - unordered store for `UnorderedFast`.
-2. Stream all input files line-by-line.
-3. Tokenize each line with fixed delimiters.
+2. Stream input files through bounded byte buffers.
+3. Tokenize across buffer boundaries using the fixed delimiters.
 4. Apply normalization (`trim`, `drop_empty`).
 5. Insert into store and update counters.
 6. Materialize unique token list.
@@ -135,17 +137,17 @@ Given one or more plain-text input files, the engine must:
 8. Stream tokens to output writer with separator policy.
 
 ### 7.2 DISK Bucket Pipeline (`UnorderedFast`, `PreserveFirstSeen`, `Alphabetical+FastBucketLocal`)
-1. Create temporary directory and N bucket files.
+1. Create a temporary directory and allocate bucket buffers on demand.
 2. Partition phase:
    - tokenize and normalize input stream,
    - compute bucket index from token hash,
    - append token to bucket file (internal line format).
 3. Reduction phase per bucket:
    - reduce buckets independently with bounded parallelism,
-   - dedupe each bucket in RAM,
+   - dedupe each bucket in memory and spill oversized sets to external runs,
    - optional local alphabetical sort,
    - materialize reduced bucket output,
-   - concatenate reduced buckets in bucket order into the final writer.
+   - concatenate reduced buckets in bucket order into the staged output.
 4. Finalize output and release temp resources.
 
 ### 7.3 DISK GlobalPerfect Pipeline (`Alphabetical+GlobalPerfect`)
@@ -155,14 +157,14 @@ Given one or more plain-text input files, the engine must:
    - sort + dedupe run,
    - flush run file.
 2. K-way merge:
-   - open all run readers,
+   - merge runs in bounded batches with intermediate passes as needed,
    - merge smallest token first,
    - global dedupe during merge using last-written tracking,
    - stream to final output writer.
 3. Finalize and cleanup temporary run files.
 
 ### 7.4 AUTO Pipeline (V1)
-- Resolve rich inputs first, then sample the resulting text inputs.
+- Resolve rich inputs first, then sample bounded byte windows of the resulting text. The public `effective_mode` helper estimates from the paths provided by its caller. The completed run reports the actual choice.
 - Read host memory telemetry (`available`, `free`, `total`).
 - Compute a safety margin and a usable-memory budget.
 - Estimate token density, uniqueness ratio, duplicate ratio, and projected RAM set size.

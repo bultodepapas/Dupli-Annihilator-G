@@ -12,50 +12,47 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify-release:
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.resolve_tag.outputs.tag }}
+      release_sha: ${{ steps.resolve_tag.outputs.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Check out release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Resolve release tag
         id: resolve_tag
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tag="$REQUESTED_TAG"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then tag="${GITHUB_REF#refs/tags/}"; fi
+          sha="$GITHUB_SHA"
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release tag" >&2; exit 1; }
+            sha="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
+            git merge-base --is-ancestor "$sha" origin/main
           fi
-
-      - name: Verify version coherence
-        shell: bash
-        run: |
-          bash scripts/ci/verify-release-consistency.sh "${{ steps.resolve_tag.outputs.tag }}"
-
-      - name: Fetch release tag reference
-        if: ${{ steps.resolve_tag.outputs.tag != '' }}
-        shell: bash
-        run: |
-          if git rev-parse -q --verify "refs/tags/${{ steps.resolve_tag.outputs.tag }}" >/dev/null; then
-            git tag -d "${{ steps.resolve_tag.outputs.tag }}"
-          fi
-          git fetch origin "refs/tags/${{ steps.resolve_tag.outputs.tag }}:refs/tags/${{ steps.resolve_tag.outputs.tag }}"
-
-      - name: Verify release tag comes from origin/main
-        if: ${{ steps.resolve_tag.outputs.tag != '' }}
-        shell: bash
-        run: |
-          bash scripts/ci/verify-tag-reachable-from-main.sh "${{ steps.resolve_tag.outputs.tag }}"
+          git checkout --detach "$sha"
+          bash .release-tools/scripts/ci/verify-release-consistency.sh "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   build-desktop:
     needs: verify-release
@@ -69,15 +66,19 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout (manual tag)
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
+      - name: Check out verified commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag }}
+          ref: ${{ needs.verify-release.outputs.release_sha }}
+          persist-credentials: false
 
-      - name: Checkout (default ref)
-        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.tag == '' }}
+      - name: Check out release tooling
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -191,6 +192,7 @@ jobs:
           echo "APPLE_API_KEY_PATH=$API_KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Configure updater for release build
+        if: ${{ needs.verify-release.outputs.release_tag != '' }}
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -199,12 +201,13 @@ jobs:
           WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
         run: |
-          node scripts/release/configure-updater.mjs
+          node .release-tools/scripts/release/configure-updater.mjs
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "2.10.1" --locked
 
       - name: Build desktop bundle
+        if: ${{ needs.verify-release.outputs.release_tag != '' }}
         working-directory: apps/desktop/src-tauri
         shell: bash
         env:
@@ -214,32 +217,38 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
-        run: |
-          if [[ -n "${{ needs.verify-release.outputs.release_tag }}" ]]; then
-            echo "Tagged release detected. Building signed artifacts."
-            cargo tauri build --ci
-          elif [[ -n "${TAURI_SIGNING_PRIVATE_KEY}" ]]; then
-            echo "Updater signing key detected. Building signed artifacts."
-            cargo tauri build --ci
-          else
-            echo "No updater signing key configured. Building unsigned artifacts."
-            cargo tauri build --ci --no-sign
-          fi
+        run: cargo tauri build --ci -- --locked
+
+      - name: Build unsigned preview
+        if: ${{ needs.verify-release.outputs.release_tag == '' }}
+        working-directory: apps/desktop/src-tauri
+        run: cargo tauri build --ci --no-sign -- --locked
 
       - name: Verify desktop artifacts
         if: ${{ needs.verify-release.outputs.release_tag != '' }}
         shell: bash
         run: |
-          bash scripts/ci/verify-desktop-artifacts.sh "${RUNNER_OS}" "apps/desktop/src-tauri/target/release/bundle"
+          bash .release-tools/scripts/ci/verify-desktop-artifacts.sh "${RUNNER_OS}" "apps/desktop/src-tauri/target/release/bundle" release-staging
 
       - name: Upload desktop bundle artifacts
+        if: ${{ needs.verify-release.outputs.release_tag != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: desktop-bundle-${{ matrix.os }}
+          path: release-staging
+          if-no-files-found: error
+
+      - name: Upload unsigned preview
+        if: ${{ needs.verify-release.outputs.release_tag == '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ matrix.os }}
           path: apps/desktop/src-tauri/target/release/bundle
           if-no-files-found: error
 
   publish-release:
+    permissions:
+      contents: write
     needs: [verify-release, build-desktop]
     runs-on: ubuntu-latest
     if: ${{ needs.verify-release.outputs.release_tag != '' }}
@@ -247,13 +256,23 @@ jobs:
       - name: Checkout release ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.verify-release.outputs.release_tag }}
+          ref: ${{ needs.verify-release.outputs.release_sha }}
+
+      - name: Check out release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: Resolve release notes file
         id: release_notes
+        env:
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
         shell: bash
         run: |
-          NOTES_PATH="docs/releases/${{ needs.verify-release.outputs.release_tag }}.md"
+          NOTES_PATH="docs/releases/$RELEASE_TAG.md"
           if [[ -f "$NOTES_PATH" ]]; then
             echo "notes_path=$NOTES_PATH" >> "$GITHUB_OUTPUT"
           else
@@ -264,8 +283,16 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: desktop-bundle-*
-          merge-multiple: true
-          path: release-assets
+          path: platform-artifacts
+
+      - name: Assemble signed updater feed
+        env:
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.verify-release.outputs.release_sha }}
+        run: |
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_SHA"
+          node .release-tools/scripts/release/updater-assets.mjs aggregate platform-artifacts release-assets "$GITHUB_REPOSITORY" "$RELEASE_TAG"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -274,17 +301,5 @@ jobs:
           name: Dupli-Annihilator-G ${{ needs.verify-release.outputs.release_tag }}
           body_path: ${{ steps.release_notes.outputs.notes_path }}
           generate_release_notes: false
-          fail_on_unmatched_files: false
-          files: |
-            release-assets/**/*-setup.exe
-            release-assets/**/*.dmg
-            release-assets/**/*.app.tar.gz
-            release-assets/**/*.app.tar.gz.sig
-            release-assets/**/*.AppImage
-            release-assets/**/*.AppImage.tar.gz
-            release-assets/**/*.AppImage.tar.gz.sig
-            release-assets/**/*.deb
-            release-assets/**/*.rpm
-            release-assets/**/*.sig
-            release-assets/**/latest.json
-            release-assets/**/latest*.json
+          fail_on_unmatched_files: true
+          files: release-assets/*

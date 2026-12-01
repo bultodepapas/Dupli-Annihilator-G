@@ -1,5 +1,4 @@
 use anyhow::Context;
-use same_file::Handle;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,11 +35,11 @@ pub enum ConfigError {
     DropLengthRangeInverted(usize, usize),
     #[error("drop_length_min and drop_length_max must be supplied together")]
     IncompleteDropLengthRange,
-    #[error("disk_buckets too small")]
+    #[error("disk_buckets must be at least {MIN_DISK_BUCKETS}")]
     DiskBucketsTooSmall,
     #[error("disk_buckets must be at most {MAX_DISK_BUCKETS}")]
     DiskBucketsTooLarge,
-    #[error("disk_run_bytes too small")]
+    #[error("disk_run_bytes must be at least {MIN_DISK_RUN_BYTES}")]
     DiskRunBytesTooSmall,
 }
 
@@ -196,7 +195,8 @@ impl Config {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 Err(ConfigError::InvalidOutputParent(parent.to_path_buf()).into())
             }
-            Err(err) => Err(err).with_context(|| format!("cannot access output directory: {}", parent.display())),
+            Err(err) => Err(err)
+                .with_context(|| format!("cannot access output directory: {}", parent.display())),
         }
     }
 
@@ -229,24 +229,46 @@ pub(crate) fn output_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 }
 
 /// Stable equality for existing regular files, including hard links and symlink aliases.
-pub struct FileIdentity(Handle);
+#[derive(PartialEq, Eq)]
+#[cfg(unix)]
+pub struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[derive(PartialEq, Eq)]
+#[cfg(not(unix))]
+pub struct FileIdentity(same_file::Handle);
 
 impl FileIdentity {
     pub fn existing(path: &Path) -> anyhow::Result<Option<Self>> {
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err).with_context(|| format!("cannot access path: {}", path.display())),
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot access path: {}", path.display()))
+            }
         };
         if !metadata.is_file() {
             return Ok(None);
         }
-        let handle = Handle::from_path(path)
-            .with_context(|| format!("cannot identify file: {}", path.display()))?;
-        Ok(Some(Self(handle)))
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Some(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            same_file::Handle::from_path(path)
+                .map(|handle| Some(Self(handle)))
+                .with_context(|| format!("cannot identify file: {}", path.display()))
+        }
     }
 
     pub fn matches(&self, path: &Path) -> anyhow::Result<bool> {
-        Ok(Self::existing(path)?.is_some_and(|other| self.0 == other.0))
+        Ok(Self::existing(path)?.as_ref() == Some(self))
     }
 }

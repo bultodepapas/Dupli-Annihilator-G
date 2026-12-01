@@ -123,7 +123,8 @@ function Resolve-RealCorpus {
         [Parameter(Mandatory = $true)]
         [string]$RepoRoot,
 
-        [switch]$RequirePresent
+        [switch]$RequirePresent,
+        [string[]]$Keys
     )
 
     $testfilesDir = Join-Path $RepoRoot "testfiles"
@@ -134,18 +135,20 @@ function Resolve-RealCorpus {
         return $null
     }
 
-    $biologyPdfs = @(Get-ChildItem -LiteralPath $testfilesDir -File | Where-Object {
-            $_.Name -like "*44638b230c0a6734a3c32b66b2ba0ed0*.pdf"
-        } | Sort-Object Name)
-    if ($biologyPdfs.Count -ne 2) {
-        throw "Expected 2 Biology PDFs in testfiles/, found $($biologyPdfs.Count)."
+    $resolved = [ordered]@{}
+    if ($Keys -contains "biology_pdf_a") {
+        $pair = @(Get-ChildItem -LiteralPath $testfilesDir -File -Filter "*44638b230c0a6734a3c32b66b2ba0ed0*.pdf" | Sort-Object Name)
+        if ($pair.Count -ne 2) { throw "Expected two biology PDFs in $testfilesDir" }
+        if ((Get-FileHash -LiteralPath $pair[0].FullName).Hash -ne (Get-FileHash -LiteralPath $pair[1].FullName).Hash) {
+            throw "Biology PDF pair is no longer byte-identical."
+        }
+        $resolved["biology_pdf_a"] = $pair[0].FullName
+        $resolved["biology_pdf_b"] = $pair[1].FullName
     }
-
-    $pabloPdf = @(Get-ChildItem -LiteralPath $testfilesDir -File | Where-Object {
-            $_.Name -like "*a3b22e2d4c54ee67642136dd94f3f5ca*.pdf"
-        })
-    if ($pabloPdf.Count -ne 1) {
-        throw "Expected 1 Pablo Escobar PDF in testfiles/, found $($pabloPdf.Count)."
+    if ($Keys -contains "pablo_pdf") {
+        $pablo = @(Get-ChildItem -LiteralPath $testfilesDir -File -Filter "*a3b22e2d4c54ee67642136dd94f3f5ca*.pdf")
+        if ($pablo.Count -ne 1) { throw "Expected one Pablo PDF in $testfilesDir" }
+        $resolved["pablo_pdf"] = $pablo[0].FullName
     }
 
     $requiredNamedFiles = @{
@@ -157,8 +160,8 @@ function Resolve-RealCorpus {
         metamorfosis_epub = "La metamorfosis.epub"
     }
 
-    $resolved = [ordered]@{}
     foreach ($entry in $requiredNamedFiles.GetEnumerator()) {
+        if ($Keys -notcontains $entry.Key) { continue }
         $path = Join-Path $testfilesDir $entry.Value
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Missing required corpus file: $path"
@@ -166,9 +169,6 @@ function Resolve-RealCorpus {
         $resolved[$entry.Key] = (Resolve-Path -LiteralPath $path).Path
     }
 
-    $resolved["biology_pdf_a"] = $biologyPdfs[0].FullName
-    $resolved["biology_pdf_b"] = $biologyPdfs[1].FullName
-    $resolved["pablo_pdf"] = $pabloPdf[0].FullName
     $resolved["testfiles_dir"] = $testfilesDir
 
     return $resolved
@@ -179,12 +179,6 @@ function Validate-RealCorpus {
         [Parameter(Mandatory = $true)]
         [System.Collections.IDictionary]$Corpus
     )
-
-    $biologyAHash = (Get-FileHash -LiteralPath $Corpus["biology_pdf_a"] -Algorithm SHA256).Hash
-    $biologyBHash = (Get-FileHash -LiteralPath $Corpus["biology_pdf_b"] -Algorithm SHA256).Hash
-    if ($biologyAHash -ne $biologyBHash) {
-        throw "Biology PDF pair is no longer byte-identical."
-    }
 
     $rows = @(
         [pscustomobject]@{ Key = "test1_csv"; Name = [IO.Path]::GetFileName($Corpus["test1_csv"]); SizeMB = [math]::Round((Get-Item -LiteralPath $Corpus["test1_csv"]).Length / 1MB, 2) }
@@ -221,17 +215,14 @@ function Ensure-CliBinary {
         Get-DefaultCliPath -RepoRoot $RepoRoot
     }
 
-    if (Test-Path -LiteralPath $resolvedPath -PathType Leaf) {
-        return (Resolve-Path -LiteralPath $resolvedPath).Path
-    }
-
-    if ($SkipCliBuild) {
-        throw "CLI binary not found and -SkipBuild was specified: $resolvedPath"
+    if ($SkipCliBuild -or $RequestedCliPath) {
+        return (Resolve-Path -LiteralPath $resolvedPath -ErrorAction Stop).Path
     }
 
     Push-Location $RepoRoot
     try {
-        cargo build -p dedupe_cli --release
+        cargo build -p dedupe_cli --release --locked | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
     }
     finally {
         Pop-Location
@@ -367,7 +358,7 @@ function Invoke-BenchmarkRun {
         throw "Benchmark run failed for $($Scenario.Name)/$($Run.Name): $($rawLines -join [Environment]::NewLine)"
     }
 
-    $jsonLine = @($rawLines | Where-Object { $_ -and $_.TrimStart().StartsWith("{") }) | Select-Object -Last 1
+    $jsonLine = @($rawLines | Where-Object { $_ -and $_.ToString().TrimStart().StartsWith("{") }) | Select-Object -Last 1
     if (-not $jsonLine) {
         throw "No benchmark summary JSON received for $($Scenario.Name)/$($Run.Name). Raw output: $($rawLines -join [Environment]::NewLine)"
     }
@@ -394,13 +385,13 @@ function Invoke-BenchmarkRun {
         mode_requested                 = $Run.Mode
         mode_effective                 = [string]$summary.mode_effective
         ordering_requested             = $Run.Ordering.Replace("-", "_")
-        ordering_effective             = [string]$summary.ordering
+        ordering_effective             = if ($summary.PSObject.Properties["ordering_effective"]) { $summary.ordering_effective } else { $summary.ordering }
         disk_alphabetical_mode_request = $Run.DiskAlphabeticalMode.Replace("-", "_")
         disk_alphabetical_mode_effect  = if ($null -ne $summary.disk_alphabetical_mode) { [string]$summary.disk_alphabetical_mode } else { "" }
         disk_buckets                   = [int]$Run.DiskBuckets
         disk_run_bytes                 = Convert-SizeToBytes -Size $Run.DiskRunSize
         extract_ms                     = $extractMs
-        core_pipeline_ms               = [int64]$summary.elapsed_ms
+        core_pipeline_ms               = if ($summary.PSObject.Properties["core_pipeline_ms"]) { $summary.core_pipeline_ms } else { $null }
         auto_available_memory_bytes    = if ($null -ne $summary.auto_available_memory_bytes) { [int64]$summary.auto_available_memory_bytes } else { $null }
         auto_total_memory_bytes        = if ($null -ne $summary.auto_total_memory_bytes) { [int64]$summary.auto_total_memory_bytes } else { $null }
         auto_usable_memory_bytes       = if ($null -ne $summary.auto_usable_memory_bytes) { [int64]$summary.auto_usable_memory_bytes } else { $null }
@@ -413,6 +404,9 @@ function Invoke-BenchmarkRun {
         warnings                       = if ($summary.warnings) { ($summary.warnings -join " | ") } else { "" }
         status                         = [string]$summary.status
         output_path                    = [string]$summary.output_path
+        token_fingerprint               = [TokenFingerprint]::FromFile($outputPath)
+        executable_sha256               = $binaryHash
+        executable_revision             = $binaryRevision
         stage_durations_json           = if ($null -ne $summary.stage_durations_ms) { $summary.stage_durations_ms | ConvertTo-Json -Compress } else { "" }
         started_at                     = [string]$summary.started_at
         finished_at                    = [string]$summary.finished_at
@@ -530,6 +524,8 @@ function Get-ValidationRecords {
         $scenarioName = $group.Name
         $scenarioResults = @($group.Group)
 
+        $fingerprints = @($scenarioResults.token_fingerprint | Sort-Object -Unique)
+        $records += New-ValidationRecord -Scenario $scenarioName -Check "token_content_parity" -Passed ($fingerprints.Count -eq 1) -Detail "$($fingerprints.Count) distinct fingerprints across $($scenarioResults.Count) outputs"
         switch ($scenarioName) {
             "single_huge_unique" {
                 foreach ($result in $scenarioResults) {
@@ -616,7 +612,9 @@ function Convert-ResultsToMarkdown {
     $lines.Add("## $dateLabel - $runTitle")
     $lines.Add("")
     $lines.Add("- Version: ``$version``")
-    $lines.Add("- Git revision: ``$gitRevision``")
+    $lines.Add("- Checkout revision: ``$gitRevision``")
+    $lines.Add("- Executable revision: ``$($Results[0].executable_revision)``")
+    $lines.Add("- Executable SHA-256: ``$($Results[0].executable_sha256)``")
     $lines.Add("- Scope: ``$SuiteName``")
     $lines.Add("- Trigger: manual benchmark run")
     $lines.Add("- Changes since previous run:")
@@ -721,7 +719,9 @@ if ($ListScenarios) {
     exit 0
 }
 
-$corpus = Resolve-RealCorpus -RepoRoot $repoRoot -RequirePresent:$RequireCorpus
+$selectedScenarios = @(Get-SelectedScenarios -AllScenarios $allScenarios -SelectedSuite $Suite)
+$corpusKeys = if ($ValidateCorpus) { $allScenarios.InputKeys } else { $selectedScenarios.InputKeys }
+$corpus = Resolve-RealCorpus -RepoRoot $repoRoot -RequirePresent:$RequireCorpus -Keys $corpusKeys
 
 if ($ValidateCorpus) {
     if ($null -eq $corpus) {
@@ -738,7 +738,12 @@ if ($null -eq $corpus) {
 }
 
 $cliBinary = Ensure-CliBinary -RepoRoot $repoRoot -RequestedCliPath $CliPath -SkipCliBuild:$SkipBuild
-$selectedScenarios = Get-SelectedScenarios -AllScenarios $allScenarios -SelectedSuite $Suite
+$binaryHash = (Get-FileHash -LiteralPath $cliBinary -Algorithm SHA256).Hash
+$binaryRevision = if ($CliPath -or $SkipBuild) { "external or reused binary" } else {
+    $revision = Get-GitRevision -RepoRoot $repoRoot
+    if (git -C $repoRoot status --porcelain) { "$revision (modified checkout)" } else { $revision }
+}
+Add-Type -Path (Join-Path $PSScriptRoot "TokenFingerprint.cs")
 
 if ($selectedScenarios.Count -eq 0) {
     throw "No scenarios matched suite '$Suite'."
@@ -831,4 +836,10 @@ Write-Output "validations_csv=$validationCsvPath"
 Write-Output "history_entry_md=$historyEntryPath"
 if ($AppendHistory) {
     Write-Output "history_appended_to=$appendedHistoryPath"
+}
+
+
+$failed = @($validationRows | Where-Object { -not $_.passed })
+if ($failed.Count -gt 0) {
+    throw "$($failed.Count) benchmark validations failed. See $validationJsonPath"
 }

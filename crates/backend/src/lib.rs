@@ -46,11 +46,14 @@ fn collect_compatible_files(
             if file_type.is_dir() {
                 dirs.push(path);
             } else if file_type.is_file()
-                && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-                    COMPATIBLE_EXTENSIONS
-                        .iter()
-                        .any(|supported| supported.eq_ignore_ascii_case(ext))
-                })
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        COMPATIBLE_EXTENSIONS
+                            .iter()
+                            .any(|supported| supported.eq_ignore_ascii_case(ext))
+                    })
             {
                 found.push(path);
             }
@@ -285,6 +288,12 @@ pub struct FrequencyResponse {
     pub entries: Vec<FrequencyEntry>,
     /// Total tokens observed across all input files (before any filters).
     pub tokens_seen: u64,
+    /// Total tokens accepted by the filters (including repeated tokens).
+    #[serde(default)]
+    pub tokens_accepted: u64,
+    /// Total tokens removed by the length filter.
+    #[serde(default)]
+    pub filtered_by_length: u64,
     /// Total distinct tokens found (= full table length before `top_n` cap).
     pub unique_tokens: u64,
 }
@@ -450,9 +459,13 @@ impl BackendService {
         config: StartJobConfig<impl Into<PathBuf>>,
         is_canceled: &impl Fn() -> bool,
     ) -> Result<StartJobResponse, CommandError> {
-        let cfg = config.into_core_config(is_canceled).map_err(map_anyhow_to_command_error)?;
-        cfg.validate().map_err(|err| map_anyhow_to_command_error(err.into()))?;
-        cfg.validate_output_path().map_err(map_anyhow_to_command_error)?;
+        let cfg = config
+            .into_core_config(is_canceled)
+            .map_err(map_anyhow_to_command_error)?;
+        cfg.validate()
+            .map_err(|err| map_anyhow_to_command_error(err.into()))?;
+        cfg.validate_output_path()
+            .map_err(map_anyhow_to_command_error)?;
         check_discovery_canceled(is_canceled).map_err(map_anyhow_to_command_error)?;
         let job_id = self
             .manager
@@ -549,22 +562,32 @@ impl BackendService {
 
         let result = token_frequency_top_n(&config, req.top_n, &NoProgress, &NoCancel)
             .map_err(map_anyhow_to_command_error)?;
-        let entries = result.entries
+        let entries = result
+            .entries
             .into_iter()
-            .map(|(token, count)| FrequencyEntry { token: token.into(), count })
+            .map(|(token, count)| FrequencyEntry {
+                token: token.into(),
+                count,
+            })
             .collect();
 
         Ok(FrequencyResponse {
             entries,
             tokens_seen: result.tokens_seen,
+            tokens_accepted: result.tokens_accepted,
+            filtered_by_length: result.filtered_by_length,
             unique_tokens: result.unique_tokens,
         })
     }
 
     pub fn run_set_op(&self, req: SetOpRequest) -> Result<SetOpResponse, CommandError> {
         let output_path = PathBuf::from(req.output);
-        let left = expand_paths(req.left.into_iter().map(PathBuf::from), Some(&output_path), &|| false)
-            .map_err(map_anyhow_to_command_error)?;
+        let left = expand_paths(
+            req.left.into_iter().map(PathBuf::from),
+            Some(&output_path),
+            &|| false,
+        )
+        .map_err(map_anyhow_to_command_error)?;
         if left.is_empty() {
             return Err(CommandError {
                 category: "invalid_config".to_string(),
@@ -573,8 +596,12 @@ impl BackendService {
             });
         }
 
-        let right = expand_paths(req.right.into_iter().map(PathBuf::from), Some(&output_path), &|| false)
-            .map_err(map_anyhow_to_command_error)?;
+        let right = expand_paths(
+            req.right.into_iter().map(PathBuf::from),
+            Some(&output_path),
+            &|| false,
+        )
+        .map_err(map_anyhow_to_command_error)?;
 
         let output_separator = if req.interpret_separator_escapes {
             parse_escaped_separator(&req.output_separator)
@@ -594,7 +621,9 @@ impl BackendService {
             drop_length_max: req.drop_length_max,
             ..Config::default()
         };
-        config.validate_output_path().map_err(map_anyhow_to_command_error)?;
+        config
+            .validate_output_path()
+            .map_err(map_anyhow_to_command_error)?;
 
         let op = match req.op {
             ApiSetOp::Diff => SetOp::Diff,
@@ -622,8 +651,12 @@ impl BackendService {
         req: FuzzyClusterRequest,
     ) -> Result<FuzzyClusterResponse, CommandError> {
         let output_path = PathBuf::from(req.output);
-        let inputs = expand_paths(req.inputs.into_iter().map(PathBuf::from), Some(&output_path), &|| false)
-            .map_err(map_anyhow_to_command_error)?;
+        let inputs = expand_paths(
+            req.inputs.into_iter().map(PathBuf::from),
+            Some(&output_path),
+            &|| false,
+        )
+        .map_err(map_anyhow_to_command_error)?;
         if inputs.is_empty() {
             return Err(CommandError {
                 category: "invalid_config".to_string(),
@@ -650,7 +683,9 @@ impl BackendService {
             drop_length_max: req.drop_length_max,
             ..Config::default()
         };
-        config.validate_output_path().map_err(map_anyhow_to_command_error)?;
+        config
+            .validate_output_path()
+            .map_err(map_anyhow_to_command_error)?;
 
         let stats = fuzzy_dedup_inputs(&config, req.max_edit_distance, &NoProgress, &NoCancel)
             .map_err(map_anyhow_to_command_error)?;
@@ -738,7 +773,11 @@ impl<P: Into<PathBuf>> StartJobConfig<P> {
 
         let output = self.output.into();
         Ok(Config {
-            inputs: expand_paths(self.inputs.into_iter().map(Into::into), Some(&output), is_canceled)?,
+            inputs: expand_paths(
+                self.inputs.into_iter().map(Into::into),
+                Some(&output),
+                is_canceled,
+            )?,
             output,
             allow_overwrite: self.allow_overwrite,
             output_separator,
@@ -791,11 +830,14 @@ fn map_anyhow_to_command_error(err: anyhow::Error) -> CommandError {
     let message = err.to_string();
     let category = if matches!(err.downcast_ref::<JobError>(), Some(JobError::Busy)) {
         "job_busy"
-    } else if matches!(err.downcast_ref::<ConfigError>(), Some(ConfigError::OutputExists(_))) {
+    } else if matches!(
+        err.downcast_ref::<ConfigError>(),
+        Some(ConfigError::OutputExists(_))
+    ) {
         "output_exists"
-    } else if err.downcast_ref::<ConfigError>().is_some() {
-        "invalid_config"
-    } else if err.downcast_ref::<InputError>().is_some() {
+    } else if err.downcast_ref::<ConfigError>().is_some()
+        || err.downcast_ref::<InputError>().is_some()
+    {
         "invalid_config"
     } else if is_canceled_error(&err) {
         "canceled"

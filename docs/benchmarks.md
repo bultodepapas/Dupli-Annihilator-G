@@ -114,9 +114,15 @@ Each result record includes:
 - requested mode and effective mode
 - requested ordering and effective ordering
 - disk settings
-- `extract_ms` and `core_pipeline_ms`
+- extraction stage time in `extract_ms`, pipeline time after planning in `core_pipeline_ms`, and end-to-end elapsed time
+- executable SHA-256 and build revision or a marker for externally supplied or reused binaries
+- order-independent token fingerprints computed outside the timed engine pipeline
 - `AUTO` decision telemetry (`auto_*` fields) when `mode=auto`
 - stage durations serialized as JSON
+
+A normal run builds the release CLI with the workspace lockfile. `-SkipBuild` reuses the existing executable. Each suite resolves the files required by its scenarios. Failed validations produce diagnostic reports and a nonzero process exit status.
+
+The offline public TXT, PDF and EPUB regression fixtures can be checked with `cargo test -p dedupe_core --test public_corpus --locked`. The larger benchmark scenarios use their original local corpus.
 
 ## Baseline Numbers
 

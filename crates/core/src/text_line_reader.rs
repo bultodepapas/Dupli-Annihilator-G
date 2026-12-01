@@ -206,3 +206,78 @@ impl<R: BufRead> LossyLineReader<R> {
         Ok(n)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoCancel;
+
+    struct SmallReads<'a> {
+        remaining: &'a [u8],
+        limit: usize,
+    }
+
+    impl Read for SmallReads<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let len = buffer.len().min(self.limit);
+            self.remaining.read(&mut buffer[..len])
+        }
+    }
+
+    #[test]
+    fn chunking_preserves_lossy_utf8_bom_and_delimiters() {
+        let bytes =
+            b"\xef\xbb\xbfcat,\xc3\xa9toile\xe2\x80\x83\xef\xbb\xbfword;\x0b\xf0\x80bad\xe2\x82";
+        let decoded = String::from_utf8_lossy(bytes);
+        let expected =
+            TokenIter::new(decoded.strip_prefix('\u{feff}').unwrap()).collect::<Vec<_>>();
+        for limit in 1..=12 {
+            let reader = SmallReads {
+                remaining: bytes,
+                limit,
+            };
+            let mut actual = Vec::new();
+            let scanned = scan_tokens(reader, &NoCancel, |token| {
+                actual.push(token.to_owned());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected, "read limit {limit}");
+            assert_eq!(scanned, bytes.len() as u64);
+        }
+    }
+
+    #[test]
+    fn incomplete_sampling_edges_are_not_tokens() {
+        let options = ScanOptions {
+            starts_file: false,
+            ends_file: false,
+            track_lines: false,
+        };
+        let mut tokens = Vec::new();
+        let read = scan_token_events(
+            "left one\u{2003}two right".as_bytes(),
+            &NoCancel,
+            options,
+            |event| {
+                if let TokenEvent::Token(token) = event {
+                    tokens.push(token.to_owned());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(read, "left one\u{2003}two right".len() as u64);
+        assert_eq!(tokens, ["one", "two"]);
+    }
+
+    #[test]
+    fn over_budget_token_returns_a_clear_error() {
+        let reader = std::io::repeat(b'x').take(MAX_TOKEN_BYTES as u64 + 1);
+        let error = scan_tokens(reader, &NoCancel, |_| {
+            panic!("unfinished token was emitted")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("token exceeds"));
+    }
+}

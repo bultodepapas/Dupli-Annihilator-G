@@ -941,6 +941,23 @@ textarea:focus-visible {
   will-change: width;
 }
 
+.bar-indeterminate {
+  width: 32%;
+  animation: indeterminate-progress 1.5s ease-in-out infinite alternate;
+}
+
+@keyframes indeterminate-progress {
+  from { margin-inline-start: 0; }
+  to { margin-inline-start: 68%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bar-indeterminate {
+    animation: none;
+    margin-inline: auto;
+  }
+}
+
 .metrics {
   margin-top: 6px;
   display: grid;
@@ -1175,6 +1192,11 @@ textarea:focus-visible {
   flex-wrap: wrap;
 }
 
+.summary-action-message {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
 /* ─── Collapsible accordion (WordChecker, Meta) ─────────────── */
 
 .accordion {
@@ -1339,6 +1361,10 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.setop-side textarea {
+  min-width: 0;
 }
 
 .setop-side-label {

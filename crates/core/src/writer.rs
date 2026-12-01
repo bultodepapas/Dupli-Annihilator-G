@@ -52,7 +52,10 @@ impl OutputWriter {
             .prefix(".dupli-output-")
             .tempdir_in(parent)
             .with_context(|| format!("cannot stage output in {}", parent.display()))?;
-        let (file, path) = file_builder.tempfile_in(directory.path())?.into_parts();
+        let (file, path) = file_builder
+            .prefix("result-")
+            .tempfile_in(directory.path())?
+            .into_parts();
         Ok(Self {
             writer: BufWriter::with_capacity(64 * 1024, file),
             sep: config.output_separator.as_bytes().to_vec(),
@@ -106,7 +109,8 @@ impl OutputWriter {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let permissions = std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o777);
+                    let permissions =
+                        std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o777);
                     self.writer.get_ref().set_permissions(permissions)?;
                 }
             }
@@ -119,7 +123,10 @@ impl OutputWriter {
             if staged.allow_overwrite {
                 staged.path.persist(destination).map_err(|err| err.error)
             } else {
-                staged.path.persist_noclobber(destination).map_err(|err| err.error)
+                staged
+                    .path
+                    .persist_noclobber(destination)
+                    .map_err(|err| err.error)
             }
             .map_err(|err| {
                 if !staged.allow_overwrite && err.kind() == io::ErrorKind::AlreadyExists {
@@ -131,5 +138,112 @@ impl OutputWriter {
             })?;
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::is_canceled_error;
+    use std::fs;
+
+    struct CancelBeforeCommit;
+
+    impl CancelCheck for CancelBeforeCommit {
+        fn begin_commit(&self) -> bool {
+            false
+        }
+    }
+
+    struct DestinationCreatedAtCommit(PathBuf);
+
+    impl CancelCheck for DestinationCreatedAtCommit {
+        fn begin_commit(&self) -> bool {
+            fs::write(&self.0, b"other writer").unwrap();
+            true
+        }
+    }
+
+    #[test]
+    fn no_clobber_preserves_a_destination_created_during_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("result.txt");
+        let config = Config {
+            output: output.clone(),
+            allow_overwrite: false,
+            ..Config::default()
+        };
+        let mut writer = OutputWriter::for_config(&config).unwrap();
+        writer.write_token("this writer").unwrap();
+        assert!(!output.exists());
+        let err = writer
+            .finish_with_cancel(&DestinationCreatedAtCommit(output.clone()))
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ConfigError>(),
+            Some(ConfigError::OutputExists(_))
+        ));
+        assert_eq!(fs::read(output).unwrap(), b"other writer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancellation_at_commit_preserves_approved_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("result.txt");
+        fs::write(&output, b"previous").unwrap();
+        let config = Config {
+            output: output.clone(),
+            ..Config::default()
+        };
+        let mut writer = OutputWriter::for_config(&config).unwrap();
+        writer.write_token("next").unwrap();
+        assert!(is_canceled_error(
+            &writer.finish_with_cancel(&CancelBeforeCommit).unwrap_err()
+        ));
+        assert_eq!(fs::read(output).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_publication_preserves_approved_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("result.txt");
+        fs::write(&output, b"previous").unwrap();
+        let config = Config {
+            output: output.clone(),
+            ..Config::default()
+        };
+        let mut writer = OutputWriter::for_config(&config).unwrap();
+        writer.write_token("next").unwrap();
+        fs::remove_file(&writer.staged.as_ref().unwrap().path).unwrap();
+        assert!(writer.finish_with_cancel(&NoCancel).is_err());
+        assert_eq!(fs::read(output).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_unix_mode_and_reports_committed_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("result.txt");
+        fs::write(&output, b"previous").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o640)).unwrap();
+        let config = Config {
+            output: output.clone(),
+            ..Config::default()
+        };
+        let mut writer = OutputWriter::for_config(&config).unwrap();
+        writer.write_token("a").unwrap();
+        writer.write_token("ñ").unwrap();
+        assert_eq!(writer.finish_with_cancel(&NoCancel).unwrap(), 4);
+        assert_eq!(fs::read(&output).unwrap(), "a\nñ".as_bytes());
+        assert_eq!(
+            fs::metadata(output).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 }
