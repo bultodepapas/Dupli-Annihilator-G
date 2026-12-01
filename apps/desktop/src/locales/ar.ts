@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const ar: Dictionary = {
+  "button.dismiss_update": "إغلاق إشعار التحديث",
+  "field.word_length_min": "الحد الأدنى لطول الكلمة",
+  "field.word_length_max": "الحد الأقصى لطول الكلمة",
+  "validation.word_length_range": "استخدم أعدادًا صحيحة من 1 إلى 10. يجب ألا يتجاوز الحد الأدنى الحد الأقصى.",
+  "message.cancel_unavailable": "لم يعد الإلغاء متاحًا. جارٍ انتظار النتيجة.",
+  "message.telemetry_disconnected": "متابعة التقدم مباشرةً غير متاحة. جارٍ إعادة الاتصال…",
+  "metric.stage_progress": "تقدم المرحلة",
   "lang.name": "العربية",
   "app.subtitle": "لوحة التحكم المكتبية Tauri",
   "status.idle": "خامل",

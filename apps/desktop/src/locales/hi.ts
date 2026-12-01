@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const hi: Dictionary = {
+  "button.dismiss_update": "अपडेट सूचना बंद करें",
+  "field.word_length_min": "शब्द की न्यूनतम लंबाई",
+  "field.word_length_max": "शब्द की अधिकतम लंबाई",
+  "validation.word_length_range": "1 से 10 तक पूर्णांक चुनें। न्यूनतम लंबाई अधिकतम से ज़्यादा नहीं हो सकती।",
+  "message.cancel_unavailable": "अब रद्द नहीं किया जा सकता। परिणाम की प्रतीक्षा है।",
+  "message.telemetry_disconnected": "लाइव प्रगति उपलब्ध नहीं है। फिर से कनेक्ट किया जा रहा है…",
+  "metric.stage_progress": "चरण की प्रगति",
   "lang.name": "हिन्दी",
   "app.subtitle": "Tauri डेस्कटॉप नियंत्रण पैनल",
   "status.idle": "निष्क्रिय",

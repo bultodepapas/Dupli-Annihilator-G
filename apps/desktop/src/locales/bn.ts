@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const bn: Dictionary = {
+  "button.dismiss_update": "আপডেটের বিজ্ঞপ্তি বন্ধ করুন",
+  "field.word_length_min": "শব্দের সর্বনিম্ন দৈর্ঘ্য",
+  "field.word_length_max": "শব্দের সর্বোচ্চ দৈর্ঘ্য",
+  "validation.word_length_range": "১ থেকে ১০ পর্যন্ত পূর্ণসংখ্যা দিন। সর্বনিম্ন দৈর্ঘ্য সর্বোচ্চ দৈর্ঘ্যের চেয়ে বড় হতে পারবে না।",
+  "message.cancel_unavailable": "এখন আর বাতিল করা যাবে না। ফলাফলের অপেক্ষায় আছে।",
+  "message.telemetry_disconnected": "লাইভ অগ্রগতি দেখা যাচ্ছে না। পুনরায় সংযোগ করা হচ্ছে…",
+  "metric.stage_progress": "ধাপের অগ্রগতি",
   "lang.name": "বাংলা",
   "app.subtitle": "Tauri ডেস্কটপ কন্ট্রোল প্যানেল",
   "status.idle": "নিষ্ক্রিয়",

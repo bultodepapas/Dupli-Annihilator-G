@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const pt: Dictionary = {
+  "button.dismiss_update": "Fechar aviso de atualização",
+  "field.word_length_min": "Comprimento mínimo da palavra",
+  "field.word_length_max": "Comprimento máximo da palavra",
+  "validation.word_length_range": "Use números inteiros de 1 a 10. O mínimo não pode ser maior que o máximo.",
+  "message.cancel_unavailable": "Já não é possível cancelar. Aguardando o resultado.",
+  "message.telemetry_disconnected": "O progresso em tempo real está indisponível. Reconectando…",
+  "metric.stage_progress": "Progresso da etapa",
   "lang.name": "Portugues",
   "app.subtitle": "Painel de Controle Desktop Tauri",
   "status.idle": "OCIOSO",

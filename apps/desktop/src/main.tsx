@@ -696,15 +696,22 @@ function validateForm(form: FormState, tr: (key: I18nKey, params?: Record<string
   if (form.separator.length === 0) {
     errors.push(tr("validation.separator_required"));
   }
+  if (form.dropByLength && !isValidLengthRange(form.dropLengthMin, form.dropLengthMax)) {
+    errors.push(tr("validation.word_length_range"));
+  }
   if (form.mode === "disk") {
-    if (!Number.isFinite(form.diskBuckets) || form.diskBuckets < 8) {
+    if (!Number.isSafeInteger(form.diskBuckets) || form.diskBuckets < 8) {
       errors.push(tr("validation.disk_buckets_min"));
     }
-    if (!Number.isFinite(form.diskRunBytes) || form.diskRunBytes < 1_000_000) {
+    if (!Number.isSafeInteger(form.diskRunBytes) || form.diskRunBytes < 1_000_000) {
       errors.push(tr("validation.disk_run_bytes_min"));
     }
   }
   return errors;
+}
+
+function isValidLengthRange(min: number, max: number): boolean {
+  return Number.isInteger(min) && Number.isInteger(max) && min >= 1 && min <= max && max <= 10;
 }
 
 function statusKey(status: RunStatus): I18nKey {
@@ -776,6 +783,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
   tr,
 }: TelemetryFooterProps) {
   const progressPercent = computeProgressPercent(progress, runStatus);
+  const stageItemsLabel = tr(progress.stage === "ExtractingText" ? "metric.stage_items" : "metric.stage_progress");
 
   if (isFocusMode) {
     const primaryMetrics = [
@@ -786,7 +794,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
     const secondaryMetrics = [
       ...(progress.stageItemsTotal > 0
         ? [{
-            label: tr("metric.stage_items"),
+            label: stageItemsLabel,
             value: `${formatInt(progress.stageItemsDone)}/${formatInt(progress.stageItemsTotal)}`,
           }]
         : []),
@@ -816,7 +824,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
           <div
             className="bar-wrap telemetry-focus-bar"
             role="progressbar"
-            aria-label={formatStageLabel(progress.stage, tr)}
+            aria-label={progress.stage === "-" ? tr("section.telemetry") : formatStageLabel(progress.stage, tr)}
             aria-valuenow={progressPercent === null ? undefined : Math.round(progressPercent)}
           >
             <div
@@ -866,7 +874,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
         </div>
         {progress.stageItemsTotal > 0 ? (
           <div>
-            {tr("metric.stage_items")}: {progress.stageItemsDone}/{progress.stageItemsTotal}
+            {stageItemsLabel}: {progress.stageItemsDone}/{progress.stageItemsTotal}
           </div>
         ) : null}
         <div>
@@ -893,7 +901,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
           {tr("metric.current_input")}: <bdi dir="ltr">{progress.currentInputPath}</bdi>
         </p>
       ) : null}
-      <p className="message">{message}</p>
+      <p className="message" role="status">{message}</p>
     </footer>
   );
 });
@@ -940,7 +948,7 @@ const Header = React.memo(function Header({
           <span>{tr("field.language")}</span>
           <select value={locale} onChange={(e) => onLocaleChange(e.target.value as Locale)}>
             {supportedLocales.map((loc) => (
-              <option key={loc} value={loc}>
+              <option key={loc} value={loc} lang={loc}>
                 {t(loc, "lang.name")}
               </option>
             ))}
@@ -995,7 +1003,7 @@ const UpdateBanner = React.memo(function UpdateBanner({
           type="button"
           onClick={onDismiss}
           disabled={updateStatus === "downloading" || updateStatus === "ready_to_restart"}
-          aria-label="Close"
+          aria-label={tr("button.dismiss_update")}
         >✕</button>
       </div>
       <p>{tr("update.banner_body", { current: appInfo?.appVersion ?? "-", latest: availableUpdate.tag })}</p>
@@ -1043,6 +1051,7 @@ const UpdateBanner = React.memo(function UpdateBanner({
 
 type SummaryScreenProps = {
   summary: RunSummary;
+  titleRef: React.RefObject<HTMLHeadingElement>;
   message: string;
   summaryBadge: { text: string; cls: string };
   summaryTopStages: Array<[string, number]>;
@@ -1062,6 +1071,7 @@ type SummaryScreenProps = {
 
 const SummaryScreen = React.memo(function SummaryScreen({
   summary,
+  titleRef,
   message,
   summaryBadge,
   summaryTopStages,
@@ -1085,7 +1095,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
       <header className="card summary-header">
         <div>
           <h2 className="summary-kicker">{tr("summary.mission_report")}</h2>
-          <h3>{tr(summaryTitleKey(summary.status))}</h3>
+          <h3 id="summary-title" ref={titleRef} tabIndex={-1}>{tr(summaryTitleKey(summary.status))}</h3>
           <p className="subtitle">
             {tr("summary.subline", {
               jobId: summary.jobId,
@@ -1273,8 +1283,10 @@ const SummaryScreen = React.memo(function SummaryScreen({
       <footer className="card summary-footer">
         <p className="message summary-action-message" role="status" hidden={!message}>{message}</p>
         <div className="button-row">
-          <button className="secondary" onClick={onOpenOutput}>{tr("button.open_output")}</button>
-          <button className="secondary" onClick={onOpenFolder}>{tr("button.open_folder")}</button>
+          <button className="secondary" disabled={summary.status !== "success" || !summary.outputPath} onClick={onOpenOutput}>
+            {tr("button.open_output")}
+          </button>
+          <button className="secondary" disabled={!summary.outputPath} onClick={onOpenFolder}>{tr("button.open_folder")}</button>
           <button className="secondary" onClick={onCopyReport}>{tr("button.copy_report")}</button>
           <button className="secondary" onClick={onExportJson}>{tr("button.export_json")}</button>
           <button className="secondary" onClick={onClose}>{tr("button.close_report")}</button>
@@ -1293,6 +1305,7 @@ type InputSectionProps = {
   runStatus: RunStatus;
   inputsDragActive: boolean;
   dropZoneRef: React.RefObject<HTMLDivElement>;
+  inputPathsRef: React.RefObject<HTMLTextAreaElement>;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onFormChange: React.Dispatch<React.SetStateAction<FormState>>;
   onOutputPathChange: (path: string) => void;
@@ -1306,6 +1319,7 @@ const InputSection = React.memo(function InputSection({
   runStatus,
   inputsDragActive,
   dropZoneRef,
+  inputPathsRef,
   tr,
   onFormChange,
   onOutputPathChange,
@@ -1324,22 +1338,25 @@ const InputSection = React.memo(function InputSection({
           {tr("button.add_folder")}
         </button>
       </div>
-      <label className="field">
-        <span>{tr("field.inputs")}</span>
+      <div className="field">
+        <label htmlFor="input-paths">{tr("field.inputs")}</label>
         <div
           className={`drop-zone ${inputsDragActive ? "drop-zone-active" : ""}`}
           ref={dropZoneRef}
         >
           <textarea
             dir="ltr"
+            id="input-paths"
+            ref={inputPathsRef}
+            aria-describedby="input-drop-hint"
             value={form.inputsText}
             onChange={(e) => onFormChange((f) => ({ ...f, inputsText: e.target.value }))}
             rows={8}
             placeholder={tr("placeholder.inputs")}
           />
-          <div className="drop-hint">{tr("hint.drop_files")}</div>
+          <div className="drop-hint" id="input-drop-hint">{tr("hint.drop_files")}</div>
         </div>
-      </label>
+      </div>
       <label className="field">
         <span>{tr("field.output")}</span>
         <input
@@ -1489,11 +1506,13 @@ const ProcessingSection = React.memo(function ProcessingSection({
       </div>
 
       {form.dropByLength && (
-        <label className="field" style={{ marginTop: "6px" }} title={tr("tooltip.processing.drop_length")}>
-          <span>{tr("field.word_length_filter")}</span>
+        <div className="field" style={{ marginTop: "6px" }} role="group" aria-labelledby="length-filter-label">
+          <span id="length-filter-label">{tr("field.word_length_filter")}</span>
           <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
             <input
               type="number"
+              aria-label={tr("field.word_length_min")}
+              aria-invalid={!isValidLengthRange(form.dropLengthMin, form.dropLengthMax)}
               min={1}
               max={10}
               value={form.dropLengthMin}
@@ -1505,6 +1524,8 @@ const ProcessingSection = React.memo(function ProcessingSection({
             <span>–</span>
             <input
               type="number"
+              aria-label={tr("field.word_length_max")}
+              aria-invalid={!isValidLengthRange(form.dropLengthMin, form.dropLengthMax)}
               min={1}
               max={10}
               value={form.dropLengthMax}
@@ -1514,7 +1535,7 @@ const ProcessingSection = React.memo(function ProcessingSection({
               style={{ width: "5rem" }}
             />
           </div>
-        </label>
+        </div>
       )}
     </section>
   );
@@ -1530,6 +1551,8 @@ type OutputSectionProps = {
   progress: ProgressSnapshot;
   canRun: boolean;
   canCancel: boolean;
+  cancelRef: React.RefObject<HTMLButtonElement>;
+  runFeedback: string;
   separatorPreview: string;
   separatorPreviewVisible: string;
   resolvedSeparator: string;
@@ -1548,6 +1571,8 @@ const OutputSection = React.memo(function OutputSection({
   progress,
   canRun,
   canCancel,
+  cancelRef,
+  runFeedback,
   separatorPreview,
   separatorPreviewVisible,
   resolvedSeparator,
@@ -1557,7 +1582,7 @@ const OutputSection = React.memo(function OutputSection({
   onStartJob,
   onCancelJob,
 }: OutputSectionProps) {
-  const stageLabel = formatStageLabel(progress.stage, tr);
+  const stageLabel = progress.stage === "-" ? tr("message.starting") : formatStageLabel(progress.stage, tr);
   const runningNarrative = formatRunningNarrative(progress.stage, tr);
   const configToggle = (enabled: boolean) => tr(enabled ? "common.on" : "common.off");
 
@@ -1567,8 +1592,7 @@ const OutputSection = React.memo(function OutputSection({
         <div className="output-focus-layout">
           <div className="output-focus-header-grid">
             <div className="output-focus-hero">
-              <div className="output-focus-kicker">{tr("running.panel_status")}</div>
-              <h2 className="output-focus-title">{stageLabel}</h2>
+              <h2 className="output-focus-title" aria-live="polite">{stageLabel}</h2>
               <p className="output-focus-copy">{runningNarrative}</p>
             </div>
 
@@ -1582,6 +1606,25 @@ const OutputSection = React.memo(function OutputSection({
           </div>
 
           <div className="output-focus-columns">
+            <section className="output-focus-section output-focus-actions-shell">
+              <div className="output-focus-section-label">{tr("running.panel_actions")}</div>
+              <div className="output-focus-actions">
+                <button
+                  ref={cancelRef}
+                  className="danger output-cancel-cta"
+                  type="button"
+                  aria-disabled={!canCancel}
+                  aria-describedby="exact-cancel-status"
+                  onClick={onCancelJob}
+                >
+                  {tr("button.cancel")}
+                </button>
+              </div>
+              <p id="exact-cancel-status" className="output-focus-note" role="status">
+                {runFeedback || tr("running.cancel_hint")}
+              </p>
+            </section>
+
             <section className="output-focus-section output-focus-config-shell">
               <div className="output-focus-section-label">{tr("running.panel_config")}</div>
               <div className="output-config-grid">
@@ -1603,17 +1646,6 @@ const OutputSection = React.memo(function OutputSection({
                 {tr("meta.effective_separator")}: <code>{escapeControlChars(resolvedSeparator)}</code>{" | "}
                 {tr("metric.preview_sample")}: <code>{separatorPreviewVisible}</code>
               </div>
-            </section>
-
-            <section className="output-focus-section output-focus-actions-shell">
-              <div className="output-focus-section-label">{tr("running.panel_actions")}</div>
-              <div className="output-focus-actions">
-                <button className="danger output-cancel-cta" disabled={!canCancel} onClick={onCancelJob}>
-                  {tr("button.cancel")}
-                </button>
-                <span className="output-run-muted">{tr(runButtonKey(runStatus))}</span>
-              </div>
-              <p className="output-focus-note">{tr("running.cancel_hint")}</p>
             </section>
           </div>
         </div>
@@ -1783,6 +1815,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
       <div className="button-row">
         <textarea
           className="path-input fuzzy-inputs-area"
+          aria-label={tr("field.inputs")}
           dir="ltr"
           value={inputs}
           onChange={(e) => onInputsChange(e.target.value)}
@@ -1796,8 +1829,9 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
       </div>
 
       <div className="button-row" style={{ marginTop: 6 }}>
-        <label className="fuzzy-edit-label">{tr("fuzzy.max_edit_label")}</label>
+        <label className="fuzzy-edit-label" htmlFor="fuzzy-edit-distance">{tr("fuzzy.max_edit_label")}</label>
         <input
+          id="fuzzy-edit-distance"
           className="fuzzy-edit-input"
           type="number"
           min={1}
@@ -1814,6 +1848,8 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
       <div className="button-row" style={{ marginTop: 6 }}>
         <input
           className="path-input"
+          aria-label={tr("field.output")}
+          dir="ltr"
           value={outputPath}
           onChange={(e) => onOutputChange(e.target.value)}
           placeholder={tr("setop.output_label")}
@@ -1825,6 +1861,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
         <button
           className="primary"
           type="button"
+          data-tool-action
           onClick={onRun}
           disabled={workUnavailable || !canRun}
         >
@@ -1836,6 +1873,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
       {message && (
         <p
           className="message"
+          role="status"
           style={{
             color:
               status === "error"
@@ -1990,6 +2028,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
         <button
           className="primary"
           type="button"
+          data-tool-action
           onClick={onRun}
           disabled={workUnavailable || !canRun}
         >
@@ -1999,7 +2038,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
       </div>
 
       {message && (
-        <p className="message" style={{ color: status === "error" ? "var(--err, #ffd4d9)" : status === "done" ? "var(--ok)" : undefined }}>
+        <p className="message" role="status" style={{ color: status === "error" ? "var(--err, #ffd4d9)" : status === "done" ? "var(--ok)" : undefined }}>
           {message}
         </p>
       )}
@@ -2063,6 +2102,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
       <div className="button-row">
         <textarea
           className="path-input"
+          aria-label={tr("field.inputs")}
           value={freqInputs}
           dir="ltr"
           rows={3}
@@ -2076,19 +2116,21 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
       </div>
 
       <div className="button-row" style={{ marginTop: 6 }}>
-        <label className="freq-topn-label">{tr("freq.top_n_label")}</label>
+        <label className="freq-topn-label" htmlFor="frequency-top-n">{tr("freq.top_n_label")}</label>
         <input
+          id="frequency-top-n"
           className="freq-topn-input"
           type="number"
           min={1}
           max={10000}
           value={freqTopN}
-          onChange={(e) => onTopNChange(Math.max(1, Math.min(10000, Number(e.target.value) || 1)))}
+          onChange={(e) => onTopNChange(Math.max(1, Math.min(10000, Math.floor(Number(e.target.value)) || 1)))}
           disabled={busy}
         />
         <button
           className="primary"
           type="button"
+          data-tool-action
           onClick={onAnalyze}
           disabled={workUnavailable || !hasInputs}
         >
@@ -2098,14 +2140,14 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
       </div>
 
       {freqMessage && (
-        <p className="message" style={{ color: freqStatus === "error" ? "var(--err, #ffd4d9)" : undefined }}>
+        <p className="message" role="status" style={{ color: freqStatus === "error" ? "var(--err, #ffd4d9)" : undefined }}>
           {freqMessage}
         </p>
       )}
 
       {freqResult && freqStatus === "done" && (
         <>
-          <p className="message" style={{ color: "var(--muted)", marginBottom: 6 }}>
+          <p id="frequency-results-title" className="message" role="status" style={{ color: "var(--muted)", marginBottom: 6 }}>
             {tr("freq.result_summary", {
               unique: freqResult.uniqueTokens.toLocaleString(),
               seen: freqResult.tokensSeen.toLocaleString(),
@@ -2115,7 +2157,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
             <p className="summary-empty">{tr("freq.no_results")}</p>
           ) : (
             <div className="freq-table-wrap">
-              <table className="freq-table">
+              <table className="freq-table" aria-labelledby="frequency-results-title">
                 <thead>
                   <tr>
                     <th className="freq-th freq-rank">{tr("freq.col_rank")}</th>
@@ -2127,7 +2169,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
                   {freqResult.entries.map((e, i) => (
                     <tr key={e.token} className="freq-row">
                       <td className="freq-td freq-rank">{i + 1}</td>
-                      <td className="freq-td freq-token">{e.token}</td>
+                      <td className="freq-td freq-token" dir="auto">{e.token}</td>
                       <td className="freq-td freq-count">{e.count.toLocaleString()}</td>
                     </tr>
                   ))}
@@ -2181,6 +2223,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
       <div className="button-row">
         <input
           className="path-input"
+          aria-label={tr("checker.path_placeholder")}
           value={checkerPath}
           dir="ltr"
           onChange={(e) => onPathChange(e.target.value)}
@@ -2196,6 +2239,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
         <button
           className="primary"
           type="button"
+          data-tool-action
           onClick={onLoad}
           disabled={workUnavailable || !checkerPath.trim()}
         >
@@ -2205,7 +2249,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
       </div>
 
       {checkerStatus === "ready" && (
-        <p className="message">{tr("checker.ready", { count: checkerWordCount })}</p>
+        <p className="message" role="status">{tr("checker.ready", { count: checkerWordCount })}</p>
       )}
       {checkerMessage && (
         <p className="message" role="status">{checkerMessage}</p>
@@ -2215,11 +2259,17 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
         <div className="button-row">
           <input
             className="path-input"
+            aria-label={tr("checker.word_placeholder")}
             value={checkerWord}
             dir="auto"
             onChange={(e) => onWordChange(e.target.value)}
             placeholder={tr("checker.word_placeholder")}
-            onKeyDown={(e) => { if (e.key === "Enter") onCheck(); }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.repeat) {
+                e.preventDefault();
+                onCheck();
+              }
+            }}
           />
           <button
             className="primary"
@@ -2233,10 +2283,10 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
       )}
 
       {checkerResult === "found" && (
-        <p className="message checker-found">{tr("checker.result_found")}</p>
+        <p className="message checker-found" role="status">{tr("checker.result_found")}</p>
       )}
       {checkerResult === "not_found" && (
-        <p className="message checker-not-found">{tr("checker.result_not_found")}</p>
+        <p className="message checker-not-found" role="status">{tr("checker.result_not_found")}</p>
       )}
     </>
   );
@@ -2262,6 +2312,8 @@ function App() {
   const [appInfo, setAppInfo] = React.useState<AppInfo | null>(null);
   const [jobState, dispatch] = React.useReducer(jobReducer, INITIAL_JOB_STATE);
   const [reportMessage, setReportMessage] = React.useState("");
+  const [cancelFeedback, setCancelFeedback] = React.useState<{ jobId: number; message: string; locked: boolean } | null>(null);
+  const [telemetryFeedback, setTelemetryFeedback] = React.useState("");
   const [inputsDragActive, setInputsDragActive] = React.useState(false);
   const [pendingOperation, setPendingOperation] = React.useState<"start" | "tool" | null>(null);
   const [activeAuxiliary, setActiveAuxiliary] = React.useState<AuxiliaryTool | null>(null);
@@ -2306,6 +2358,7 @@ function App() {
   const pollingRef = React.useRef<Promise<void> | null>(null);
   const pollingErrorRef = React.useRef(false);
   const startPendingRef = React.useRef(false);
+  const cancelingJobRef = React.useRef<number | null>(null);
   const workPendingRef = React.useRef(false);
   const auxiliaryRequestRef = React.useRef<AuxiliaryRequest | null>(null);
   const outputPathRevision = React.useRef(0);
@@ -2317,7 +2370,15 @@ function App() {
   const updateRestartReadyRef = React.useRef(false);
   const updateAutoCheckedRef = React.useRef(false);
   const dropZoneRef = React.useRef<HTMLDivElement>(null);
+  const inputPathsRef = React.useRef<HTMLTextAreaElement>(null);
   const workspaceMainRef = React.useRef<HTMLDivElement | null>(null);
+  const workspaceToolsRef = React.useRef<HTMLDivElement>(null);
+  const workspaceFocusRef = React.useRef<HTMLElement>(null);
+  const cancelExactRef = React.useRef<HTMLButtonElement>(null);
+  const summaryTitleRef = React.useRef<HTMLHeadingElement>(null);
+  const previousExactView = React.useRef<"workspace" | "running" | "report">("workspace");
+  const auxiliaryCancelRef = React.useRef<HTMLButtonElement>(null);
+  const auxiliaryOriginRef = React.useRef<HTMLButtonElement | null>(null);
 
   // Destructure for convenience in derived values and callbacks.
   const { runStatus, jobId, progress, message, lastSummary } = jobState;
@@ -2355,13 +2416,18 @@ function App() {
   const workUnavailableRef = React.useRef(workUnavailable);
   React.useLayoutEffect(() => { workUnavailableRef.current = workUnavailable; }, [workUnavailable]);
   const canRun = !workUnavailable && validationErrors.length === 0;
-  const canCancel = runStatus === "running" && activeJobId !== null;
+  const currentCancel = cancelFeedback?.jobId === activeJobId ? cancelFeedback : null;
+  const canCancel = activeJobId !== null && !currentCancel?.locked;
+  const runFeedback = [currentCancel?.message, telemetryFeedback].filter(Boolean).join(" ");
   const isFocusMode = runStatus === "running";
   const exactFormLocked = isFocusMode || pendingOperation === "start";
 
   const beginWork = React.useCallback((operation: "start" | "tool" = "tool") => {
     if (workPendingRef.current || updateTransitionRef.current || runStatus === "running") return false;
     workPendingRef.current = true;
+    if (operation === "tool" && document.activeElement instanceof HTMLButtonElement && document.activeElement.hasAttribute("data-tool-action")) {
+      auxiliaryOriginRef.current = document.activeElement;
+    }
     setPendingOperation(operation);
     setInputsDragActive(false);
     return true;
@@ -2590,13 +2656,17 @@ function App() {
       let batch: EmittedEvent[];
       do {
         batch = await invoke<EmittedEvent[]>("next_events", NEXT_EVENTS_REQ);
-        pollingErrorRef.current = false;
+        if (pollingErrorRef.current) {
+          pollingErrorRef.current = false;
+          setTelemetryFeedback("");
+        }
         batch.forEach(dispatchEvent);
       } while (batch.length === NEXT_EVENTS_REQ.req.maxEvents && !startPendingRef.current);
     })().catch((error: unknown) => {
       if (!pollingErrorRef.current) {
         console.error("Unable to receive job events", commandErrorMessage(error));
         pollingErrorRef.current = true;
+        setTelemetryFeedback(t(localeRef.current, "message.telemetry_disconnected"));
       }
     }).finally(() => {
       pollingRef.current = null;
@@ -2681,23 +2751,24 @@ function App() {
   }, [beginWork, dispatch, finishWork, form, parsedInputs, pollEvents, validationErrors]);
 
   const cancelJob = React.useCallback(async () => {
-    if (activeJobId === null) {
-      return;
-    }
+    if (activeJobId === null || cancelingJobRef.current === activeJobId) return;
+
+    cancelingJobRef.current = activeJobId;
+    setCancelFeedback({ jobId: activeJobId, message: t(localeRef.current, "message.cancel_requested"), locked: true });
     try {
       const res = await invoke<{ acknowledged: boolean }>("cancel_job", {
         req: { jobId: activeJobId },
       });
-      if (res.acknowledged) {
-        dispatch({ type: "set_message", message: t(localeRef.current, "message.cancel_requested") });
-      }
+      if (!res.acknowledged) setCancelFeedback((prev) => prev?.jobId === activeJobId
+        ? { ...prev, message: t(localeRef.current, "message.cancel_unavailable") }
+        : prev);
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.cancel_failed", { detail: commandErrorMessage(err) }),
-      });
+      if (cancelingJobRef.current === activeJobId) cancelingJobRef.current = null;
+      setCancelFeedback((prev) => prev?.jobId === activeJobId
+        ? { ...prev, message: t(localeRef.current, "message.cancel_failed", { detail: commandErrorMessage(err) }), locked: false }
+        : prev);
     }
-  }, [activeJobId, dispatch]);
+  }, [activeJobId]);
 
   const pickInputFiles = React.useCallback(async () => {
     try {
@@ -2790,7 +2861,7 @@ function App() {
   }, [changeOutputPath, form.outputPath, dispatch]);
 
   const openSummaryOutput = React.useCallback(async () => {
-    if (!lastSummary) {
+    if (lastSummary?.status !== "success" || !lastSummary.outputPath) {
       return;
     }
     try {
@@ -3381,23 +3452,39 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [appInfo?.appVersion, checkForUpdates]);
 
-  React.useEffect(() => {
-    const node = workspaceMainRef.current;
-    if (!node) {
-      return;
+  const currentExactView = showSummaryScreen ? "report" : isFocusMode ? "running" : "workspace";
+  React.useLayoutEffect(() => {
+    workspaceMainRef.current?.toggleAttribute("inert", exactFormLocked);
+    workspaceToolsRef.current?.toggleAttribute("inert", exactFormLocked);
+    workspaceFocusRef.current?.toggleAttribute("inert", pendingOperation === "start");
+  }, [currentExactView, exactFormLocked, pendingOperation]);
+
+  React.useLayoutEffect(() => {
+    if (previousExactView.current === currentExactView) return;
+    previousExactView.current = currentExactView;
+    if (currentExactView === "report") summaryTitleRef.current?.focus();
+    else if (currentExactView === "running") cancelExactRef.current?.focus();
+    else inputPathsRef.current?.focus();
+  }, [currentExactView]);
+
+  React.useLayoutEffect(() => {
+    const origin = auxiliaryOriginRef.current;
+    if (!origin) return;
+
+    const current = document.activeElement;
+    if (activeAuxiliary && (current === origin || current === document.body)) {
+      auxiliaryCancelRef.current?.focus();
+    } else if (pendingOperation === null) {
+      if (origin.isConnected && (current === document.body || current === auxiliaryCancelRef.current)) origin.focus();
+      auxiliaryOriginRef.current = null;
     }
-    if (exactFormLocked) {
-      node.setAttribute("inert", "");
-    } else {
-      node.removeAttribute("inert");
-    }
-  }, [exactFormLocked]);
+  }, [activeAuxiliary, pendingOperation]);
 
   // ── Render ──────────────────────────────────────────────────────────────────
 
   const cancelControl = activeAuxiliary ? (
     <>
-      <button className="danger" type="button" disabled={auxiliaryCancelPending} onClick={cancelAuxiliary}>
+      <button ref={auxiliaryCancelRef} className="danger" type="button" aria-disabled={auxiliaryCancelPending} onClick={cancelAuxiliary}>
         {tr("button.cancel")}
       </button>
       {auxiliaryCancelMessage && <span role="status">{auxiliaryCancelMessage}</span>}
@@ -3435,9 +3522,10 @@ function App() {
       ) : null}
 
       {showSummaryScreen && lastSummary && summaryBadge ? (
-        <main className="summary-main">
+        <main className="summary-main" aria-labelledby="summary-title">
           <SummaryScreen
             summary={lastSummary}
+            titleRef={summaryTitleRef}
             message={reportMessage}
             summaryBadge={summaryBadge}
             summaryTopStages={summaryTopStages}
@@ -3457,7 +3545,7 @@ function App() {
         </main>
       ) : (
         <>
-          <section className={`workspace ${isFocusMode ? "workspace-running" : ""}`}>
+          <main className={`workspace ${isFocusMode ? "workspace-running" : ""}`}>
             <div
               ref={workspaceMainRef}
               className={`workspace-main ${isFocusMode ? "workspace-main-muted" : ""}`}
@@ -3468,6 +3556,7 @@ function App() {
                 runStatus={runStatus}
                 inputsDragActive={inputsDragActive}
                 dropZoneRef={dropZoneRef}
+                inputPathsRef={inputPathsRef}
                 tr={tr}
                 onFormChange={setForm}
                 onOutputPathChange={changeOutputPath}
@@ -3475,95 +3564,14 @@ function App() {
                 onPickInputFolder={() => void pickInputFolder()}
                 onPickOutputFile={() => void pickOutputFile()}
               />
-              <div className="col-processing">
-                <ProcessingSection
-                  form={form}
-                  tr={tr}
-                  onFormChange={setForm}
-                />
-                <section className="card">
-                  <h2>{tr("section.checker")}</h2>
-                  <WordCheckerPanel
-                    checkerPath={checkerPath}
-                    checkerStatus={checkerStatus}
-                    workUnavailable={workUnavailable}
-                    cancelControl={activeAuxiliary === "checker" ? cancelControl : null}
-                    checkerWordCount={checkerWordCount}
-                    checkerWord={checkerWord}
-                    checkerResult={checkerResult}
-                    checkerMessage={checkerMessage}
-                    tr={tr}
-                    onPathChange={changeCheckerPath}
-                    onPickFile={() => void pickCheckerFile()}
-                    onLoad={() => void loadWordlist()}
-                    onWordChange={changeCheckerWord}
-                    onCheck={() => void checkWord()}
-                  />
-                </section>
-                <section className="card">
-                  <h2>{tr("section.frequency")}</h2>
-                  <FrequencyPanel
-                    freqInputs={freqInputs}
-                    freqTopN={freqTopN}
-                    freqStatus={freqStatus}
-                    workUnavailable={workUnavailable}
-                    cancelControl={activeAuxiliary === "frequency" ? cancelControl : null}
-                    freqResult={freqResult}
-                    freqMessage={freqMessage}
-                    tr={tr}
-                    onInputsChange={setFreqInputs}
-                    onTopNChange={setFreqTopN}
-                    onPickFiles={() => void pickFreqFiles()}
-                    onAnalyze={() => void runFrequencyAnalysis()}
-                  />
-                </section>
-                <section className="card">
-                  <h2>{tr("section.fuzzy")}</h2>
-                  <FuzzyClusterPanel
-                    inputs={fuzzyInputs}
-                    maxEdit={fuzzyMaxEdit}
-                    outputPath={fuzzyOutput}
-                    status={fuzzyStatus}
-                    workUnavailable={workUnavailable}
-                    cancelControl={activeAuxiliary === "fuzzy" ? cancelControl : null}
-                    result={fuzzyResult}
-                    message={fuzzyMessage}
-                    tr={tr}
-                    onInputsChange={setFuzzyInputs}
-                    onMaxEditChange={setFuzzyMaxEdit}
-                    onOutputChange={setFuzzyOutput}
-                    onPickFiles={() => void pickFuzzyFiles()}
-                    onPickOutput={() => void pickFuzzyOutput()}
-                    onRun={() => void runFuzzyCluster()}
-                  />
-                </section>
-                <section className="card">
-                  <h2>{tr("section.setop")}</h2>
-                  <SetOpPanel
-                    leftInputs={setopLeft}
-                    rightInputs={setopRight}
-                    op={setopOp}
-                    outputPath={setopOutput}
-                    status={setopStatus}
-                    workUnavailable={workUnavailable}
-                    cancelControl={activeAuxiliary === "set" ? cancelControl : null}
-                    result={setopResult}
-                    message={setopMessage}
-                    tr={tr}
-                    onLeftChange={setSetopLeft}
-                    onRightChange={setSetopRight}
-                    onOpChange={setSetopOp}
-                    onOutputChange={setSetopOutput}
-                    onPickLeft={() => void pickSetopFiles("left")}
-                    onPickRight={() => void pickSetopFiles("right")}
-                    onPickOutput={() => void pickSetopOutput()}
-                    onRun={() => void runSetOp()}
-                  />
-                </section>
-              </div>
+              <ProcessingSection
+                form={form}
+                tr={tr}
+                onFormChange={setForm}
+              />
             </div>
 
-            <aside className={`workspace-focus ${isFocusMode ? "workspace-focus-active" : ""}`}>
+            <aside ref={workspaceFocusRef} className={`workspace-focus ${isFocusMode ? "workspace-focus-active" : ""}`}>
               <OutputSection
                 form={form}
                 runStatus={runStatus}
@@ -3572,6 +3580,8 @@ function App() {
                 progress={progress}
                 canRun={canRun}
                 canCancel={canCancel}
+                cancelRef={cancelExactRef}
+                runFeedback={runFeedback}
                 separatorPreview={separatorPreview}
                 separatorPreviewVisible={separatorPreviewVisible}
                 resolvedSeparator={resolvedSeparator}
@@ -3582,14 +3592,96 @@ function App() {
                 onCancelJob={() => void cancelJob()}
               />
             </aside>
-          </section>
+
+            <div ref={workspaceToolsRef} className="workspace-tools" aria-disabled={exactFormLocked}>
+              <section className="card" aria-labelledby="checker-title">
+                <h2 id="checker-title">{tr("section.checker")}</h2>
+                <WordCheckerPanel
+                  checkerPath={checkerPath}
+                  checkerStatus={checkerStatus}
+                  workUnavailable={workUnavailable}
+                  cancelControl={activeAuxiliary === "checker" ? cancelControl : null}
+                  checkerWordCount={checkerWordCount}
+                  checkerWord={checkerWord}
+                  checkerResult={checkerResult}
+                  checkerMessage={checkerMessage}
+                  tr={tr}
+                  onPathChange={changeCheckerPath}
+                  onPickFile={() => void pickCheckerFile()}
+                  onLoad={() => void loadWordlist()}
+                  onWordChange={changeCheckerWord}
+                  onCheck={() => void checkWord()}
+                />
+              </section>
+              <section className="card" aria-labelledby="frequency-title">
+                <h2 id="frequency-title">{tr("section.frequency")}</h2>
+                <FrequencyPanel
+                  freqInputs={freqInputs}
+                  freqTopN={freqTopN}
+                  freqStatus={freqStatus}
+                  workUnavailable={workUnavailable}
+                  cancelControl={activeAuxiliary === "frequency" ? cancelControl : null}
+                  freqResult={freqResult}
+                  freqMessage={freqMessage}
+                  tr={tr}
+                  onInputsChange={setFreqInputs}
+                  onTopNChange={setFreqTopN}
+                  onPickFiles={() => void pickFreqFiles()}
+                  onAnalyze={() => void runFrequencyAnalysis()}
+                />
+              </section>
+              <section className="card" aria-labelledby="fuzzy-title">
+                <h2 id="fuzzy-title">{tr("section.fuzzy")}</h2>
+                <FuzzyClusterPanel
+                  inputs={fuzzyInputs}
+                  maxEdit={fuzzyMaxEdit}
+                  outputPath={fuzzyOutput}
+                  status={fuzzyStatus}
+                  workUnavailable={workUnavailable}
+                  cancelControl={activeAuxiliary === "fuzzy" ? cancelControl : null}
+                  result={fuzzyResult}
+                  message={fuzzyMessage}
+                  tr={tr}
+                  onInputsChange={setFuzzyInputs}
+                  onMaxEditChange={setFuzzyMaxEdit}
+                  onOutputChange={setFuzzyOutput}
+                  onPickFiles={() => void pickFuzzyFiles()}
+                  onPickOutput={() => void pickFuzzyOutput()}
+                  onRun={() => void runFuzzyCluster()}
+                />
+              </section>
+              <section className="card" aria-labelledby="setop-title">
+                <h2 id="setop-title">{tr("section.setop")}</h2>
+                <SetOpPanel
+                  leftInputs={setopLeft}
+                  rightInputs={setopRight}
+                  op={setopOp}
+                  outputPath={setopOutput}
+                  status={setopStatus}
+                  workUnavailable={workUnavailable}
+                  cancelControl={activeAuxiliary === "set" ? cancelControl : null}
+                  result={setopResult}
+                  message={setopMessage}
+                  tr={tr}
+                  onLeftChange={setSetopLeft}
+                  onRightChange={setSetopRight}
+                  onOpChange={setSetopOp}
+                  onOutputChange={setSetopOutput}
+                  onPickLeft={() => void pickSetopFiles("left")}
+                  onPickRight={() => void pickSetopFiles("right")}
+                  onPickOutput={() => void pickSetopOutput()}
+                  onRun={() => void runSetOp()}
+                />
+              </section>
+            </div>
+          </main>
 
           <div className={`telemetry-dock ${isFocusMode ? "telemetry-dock-active" : ""}`}>
             <TelemetryFooter
               progress={progress}
               validationErrors={validationErrors}
               runStatus={runStatus}
-              message={message}
+              message={telemetryFeedback || message}
               isFocusMode={isFocusMode}
               tr={tr}
             />

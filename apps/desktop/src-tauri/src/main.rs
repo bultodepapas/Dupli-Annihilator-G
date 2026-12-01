@@ -4,14 +4,15 @@ mod auxiliary;
 
 use auxiliary::{AuxiliaryCancellation, AuxiliaryOperations};
 use dedupe_backend::{
-    AppInfo, BackendService, CancelCheck, CancelJobRequest, CancelJobResponse, CheckWordResponse,
-    CommandError, EmittedEvent, FrequencyRequest, FrequencyResponse, FuzzyClusterRequest,
+    AppInfo, BackendJobEvent, BackendService, CancelCheck, CancelJobRequest, CancelJobResponse,
+    CheckWordResponse, CommandError, FrequencyRequest, FrequencyResponse, FuzzyClusterRequest,
     FuzzyClusterResponse, LoadCheckerResponse, RuntimeState, SetOpRequest, SetOpResponse,
     StartJobRequest, StartJobResponse,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,12 +21,21 @@ use std::time::Duration;
 struct AppState {
     backend: Arc<BackendService>,
     processing: Arc<AtomicBool>,
+    waiting_for_events: Arc<AtomicBool>,
     auxiliary: AuxiliaryOperations,
 }
 
-struct ProcessingGuard(Arc<AtomicBool>);
+struct BusyGuard(Arc<AtomicBool>);
 
-impl Drop for ProcessingGuard {
+impl BusyGuard {
+    fn try_acquire(busy: &Arc<AtomicBool>) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(Self(Arc::clone(busy)))
+    }
+}
+
+impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
@@ -63,19 +73,14 @@ impl AppState {
         &self,
         operation: impl FnOnce(&BackendService) -> Result<T, CommandError> + Send + 'static,
     ) -> Result<T, CommandError> {
-        if self
-            .processing
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        let Some(guard) = BusyGuard::try_acquire(&self.processing) else {
             return Err(CommandError {
                 category: "busy".into(),
                 message: "Another desktop operation is already running.".into(),
                 detail: None,
             });
-        }
+        };
 
-        let guard = ProcessingGuard(Arc::clone(&self.processing));
         let backend = Arc::clone(&self.backend);
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = guard;
@@ -102,6 +107,12 @@ impl AppState {
 struct NextEventsRequest {
     max_events: usize,
     timeout_ms: u64,
+}
+
+#[derive(Serialize)]
+struct DashboardEvent {
+    topic: &'static str,
+    payload: BackendJobEvent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,57 +160,103 @@ fn get_runtime_state(state: tauri::State<'_, AppState>) -> RuntimeState {
 }
 
 #[tauri::command]
-fn path_exists(path: String) -> bool {
-    std::path::Path::new(&path).exists()
+async fn path_exists(path: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || Path::new(&path).exists())
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
-fn default_output_path() -> String {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    let home = home.map(PathBuf::from);
-    let desktop = home
-        .as_ref()
-        .map(|p| p.join("Desktop"))
-        .filter(|p| p.is_dir());
+async fn default_output_path() -> Result<String, String> {
+    run_system_operation(|| {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
 
-    let base = if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
-        desktop.or(home)
-    } else {
-        home
-    }
-    .or_else(|| std::env::current_dir().ok())
-    .unwrap_or_else(|| PathBuf::from("."));
+        let base = if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
+            home.as_ref()
+                .map(|path| path.join("Desktop"))
+                .filter(|path| path.is_dir())
+                .or(home)
+        } else {
+            home
+        }
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
 
-    base.join("ready.csv").to_string_lossy().into_owned()
+        Ok(base.join("ready.csv").to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
-fn next_events(state: tauri::State<'_, AppState>, req: NextEventsRequest) -> Vec<EmittedEvent> {
+async fn next_events(
+    state: tauri::State<'_, AppState>,
+    req: NextEventsRequest,
+) -> Result<Vec<DashboardEvent>, String> {
     let max_events = req.max_events.clamp(1, 256);
-    let timeout_ms = req.timeout_ms.min(5_000);
-    state
-        .backend
-        .next_emitted_events_batch(Duration::from_millis(timeout_ms), max_events)
-}
-
-#[tauri::command]
-fn open_output(req: OpenPathRequest) -> Result<(), String> {
-    open_path_with_default_app(&req.path)
-}
-
-#[tauri::command]
-fn open_output_folder(req: OpenPathRequest) -> Result<(), String> {
-    let path = PathBuf::from(req.path);
-    let Some(parent) = path.parent() else {
-        return Err("output path has no parent directory".to_string());
+    let timeout = Duration::from_millis(req.timeout_ms.min(5_000));
+    if timeout.is_zero() {
+        return Ok(read_events(&state.backend, timeout, max_events));
+    }
+    let Some(guard) = BusyGuard::try_acquire(&state.waiting_for_events) else {
+        return Err("Another event request is already waiting.".to_string());
     };
-    open_path_with_default_app(&parent.to_string_lossy())
+    let backend = Arc::clone(&state.backend);
+    run_system_operation(move || {
+        let _guard = guard;
+        Ok(read_events(&backend, timeout, max_events))
+    })
+    .await
+}
+
+fn read_events(
+    backend: &BackendService,
+    timeout: Duration,
+    max_events: usize,
+) -> Vec<DashboardEvent> {
+    let Some(first) = backend.next_event_timeout(timeout) else {
+        return Vec::new();
+    };
+    std::iter::once(first)
+        .chain(std::iter::from_fn(|| backend.try_next_event()))
+        .take(max_events)
+        .map(|payload| DashboardEvent {
+            topic: payload.topic(),
+            payload,
+        })
+        .collect()
 }
 
 #[tauri::command]
-fn export_summary_json(req: ExportSummaryJsonRequest) -> Result<(), String> {
-    fs::write(&req.path, req.content)
-        .map_err(|e| format!("failed to write summary JSON '{}': {e}", req.path))
+async fn open_output(req: OpenPathRequest) -> Result<(), String> {
+    run_system_operation(move || open_path_with_default_app(&req.path)).await
+}
+
+#[tauri::command]
+async fn open_output_folder(req: OpenPathRequest) -> Result<(), String> {
+    run_system_operation(move || {
+        let path = Path::new(&req.path);
+        let Some(parent) = path.parent() else {
+            return Err("output path has no parent directory".to_string());
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        open_path_with_default_app(parent)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_summary_json(req: ExportSummaryJsonRequest) -> Result<(), String> {
+    run_system_operation(move || {
+        fs::write(&req.path, req.content)
+            .map_err(|e| format!("failed to write summary JSON '{}': {e}", req.path))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -280,19 +337,27 @@ async fn run_fuzzy_cluster(
 }
 
 #[tauri::command]
-fn open_external_url(req: OpenExternalUrlRequest) -> Result<(), String> {
-    let url = req.url.trim();
+async fn open_external_url(req: OpenExternalUrlRequest) -> Result<(), String> {
     const ALLOWED_PREFIX: &str = "https://github.com/bultodepapas/Dupli-Annihilator-G/releases";
 
-    if !url.starts_with(ALLOWED_PREFIX) {
+    if !req.url.trim().starts_with(ALLOWED_PREFIX) {
         return Err("blocked external URL".to_string());
     }
 
-    open_path_with_default_app(url)
+    run_system_operation(move || open_path_with_default_app(req.url.trim())).await
 }
 
-fn open_path_with_default_app(path: &str) -> Result<(), String> {
-    open::that(path).map_err(|e| format!("failed to open '{}': {e}", path))
+async fn run_system_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(operation)
+        .await
+        .map_err(|error| format!("The desktop operation failed: {error}"))?
+}
+
+fn open_path_with_default_app(path: impl AsRef<OsStr>) -> Result<(), String> {
+    let path = path.as_ref();
+    open::that(path).map_err(|e| format!("failed to open '{}': {e}", path.to_string_lossy()))
 }
 
 fn with_app_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {

@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const zhCn: Dictionary = {
+  "button.dismiss_update": "关闭更新提示",
+  "field.word_length_min": "最短词长",
+  "field.word_length_max": "最长词长",
+  "validation.word_length_range": "请输入 1 到 10 的整数，最短词长不能超过最长词长。",
+  "message.cancel_unavailable": "当前已无法取消。正在等待结果。",
+  "message.telemetry_disconnected": "无法获取实时进度，正在重新连接…",
+  "metric.stage_progress": "阶段进度",
   "lang.name": "简体中文",
   "app.subtitle": "Tauri 桌面控制面板",
   "status.idle": "空闲",

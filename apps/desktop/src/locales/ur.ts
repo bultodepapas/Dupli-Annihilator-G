@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const ur: Dictionary = {
+  "button.dismiss_update": "اپ ڈیٹ کا نوٹس بند کریں",
+  "field.word_length_min": "لفظ کی کم از کم لمبائی",
+  "field.word_length_max": "لفظ کی زیادہ سے زیادہ لمبائی",
+  "validation.word_length_range": "1 سے 10 تک صحیح اعداد درج کریں۔ کم از کم لمبائی زیادہ سے زیادہ لمبائی سے بڑی نہیں ہو سکتی۔",
+  "message.cancel_unavailable": "اب منسوخ نہیں کیا جا سکتا۔ نتیجے کا انتظار ہے۔",
+  "message.telemetry_disconnected": "براہ راست پیش رفت دستیاب نہیں ہے۔ دوبارہ جوڑا جا رہا ہے…",
+  "metric.stage_progress": "مرحلے کی پیش رفت",
   "lang.name": "اردو",
   "app.subtitle": "Tauri ڈیسک ٹاپ کنٹرول پینل",
   "status.idle": "غیر فعال",

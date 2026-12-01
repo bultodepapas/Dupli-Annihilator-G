@@ -1,4 +1,4 @@
-use super::{with_app_commands, AppState};
+use super::{with_app_commands, AppState, BusyGuard};
 use dedupe_backend::CancelCheck;
 use serde_json::{json, Value};
 use std::fs;
@@ -7,10 +7,10 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{
-    ipc::{CallbackFn, InvokeBody},
+    ipc::{CallbackFn, InvokeBody, InvokeResponse},
     test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY},
     webview::InvokeRequest,
-    WebviewWindow, WebviewWindowBuilder,
+    Manager, WebviewWindow, WebviewWindowBuilder,
 };
 
 fn invoke(
@@ -18,19 +18,20 @@ fn invoke(
     command: &str,
     body: Value,
 ) -> Result<Value, Value> {
-    get_ipc_response(
-        webview,
-        InvokeRequest {
-            cmd: command.into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
-            body: InvokeBody::Json(body),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.to_owned(),
-        },
-    )
-    .map(|response| response.deserialize().unwrap())
+    get_ipc_response(webview, request(command, body))
+        .map(|response| response.deserialize().unwrap())
+}
+
+fn request(command: &str, body: Value) -> InvokeRequest {
+    InvokeRequest {
+        cmd: command.into(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        url: "tauri://localhost".parse().unwrap(),
+        body: InvokeBody::Json(body),
+        headers: Default::default(),
+        invoke_key: INVOKE_KEY.to_owned(),
+    }
 }
 
 struct Fixture(PathBuf);
@@ -55,6 +56,73 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn long_event_poll_releases_the_ipc_dispatcher_before_the_timeout() {
+    let app = with_app_commands(mock_builder())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    let timeout_ms = 500;
+    let (responded, response) = mpsc::channel();
+    let started = Instant::now();
+    webview.clone().on_message(
+        request(
+            "next_events",
+            json!({"req": {"maxEvents": 64, "timeoutMs": timeout_ms}}),
+        ),
+        Box::new(move |_, _, result, _, _| responded.send(result).unwrap()),
+    );
+    let dispatched_in = started.elapsed();
+    assert_eq!(
+        invoke(&webview, "get_runtime_state", json!({})).unwrap()["isRunning"],
+        false
+    );
+    let status_in = started.elapsed();
+    let InvokeResponse::Ok(response) = response.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected an empty batch");
+    };
+    assert_eq!(response.deserialize::<Value>().unwrap(), json!([]));
+    println!(
+        "IPC dispatch {dispatched_in:?}, runtime query {status_in:?}, poll response {:?}",
+        started.elapsed()
+    );
+    assert!(
+        status_in < Duration::from_millis(timeout_ms),
+        "runtime query waited for the event poll"
+    );
+}
+
+#[test]
+fn one_timed_poll_leaves_immediate_dashboard_polls_available() {
+    let app = with_app_commands(mock_builder())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    let state = app.state::<AppState>();
+    let waiting = BusyGuard::try_acquire(&state.waiting_for_events).unwrap();
+    let poll = |timeout| {
+        invoke(
+            &webview,
+            "next_events",
+            json!({"req": {"maxEvents": 1, "timeoutMs": timeout}}),
+        )
+    };
+    assert_eq!(
+        poll(1).unwrap_err(),
+        "Another event request is already waiting."
+    );
+    assert_eq!(poll(0).unwrap(), json!([]));
+    drop(waiting);
+    assert_eq!(poll(1).unwrap(), json!([]));
+}
+
+#[test]
 fn ipc_preserves_no_clobber_and_delivers_complete_auto_summary() {
     let fixture = Fixture::new();
     let input = fixture.0.join("in.txt");
@@ -75,6 +143,7 @@ fn ipc_preserves_no_clobber_and_delivers_complete_auto_summary() {
                 "output": output,
                 "mode": "auto",
                 "allowOverwrite": false,
+                "perFileStats": true,
             }
         }
     });
@@ -92,12 +161,12 @@ fn ipc_preserves_no_clobber_and_delivers_complete_auto_summary() {
         let events = invoke(
             &webview,
             "next_events",
-            json!({"req": {"maxEvents": 64, "timeoutMs": 0}}),
+            json!({"req": {"maxEvents": 2, "timeoutMs": 0}}),
         )
         .unwrap();
+        let events = events.as_array().unwrap();
+        assert!(events.len() <= 2);
         if let Some(event) = events
-            .as_array()
-            .unwrap()
             .iter()
             .find(|event| event["topic"] == "job://summary")
         {
@@ -110,6 +179,7 @@ fn ipc_preserves_no_clobber_and_delivers_complete_auto_summary() {
     assert_eq!(summary["status"], "success");
     assert_eq!(summary["mode"], "auto");
     assert_eq!(summary["unique_tokens"], 2);
+    assert_eq!(summary["per_file"][0]["tokens_seen"], 3);
     assert!(summary["auto_sample_tokens"].is_u64());
     assert!(summary["auto_decision_reason"].is_string());
     assert_eq!(fs::read_to_string(&output).unwrap(), "alpha\nbeta");
@@ -123,6 +193,30 @@ fn ipc_preserves_no_clobber_and_delivers_complete_auto_summary() {
     assert_eq!(loaded["wordCount"], 2);
     let checked = invoke(&webview, "check_word", json!({"word": "beta"})).unwrap();
     assert_eq!(checked["found"], true);
+}
+
+#[test]
+fn report_export_preserves_the_content_and_ipc_result() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("summary.json");
+    let app = with_app_commands(mock_builder())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    let content = "{\"status\":\"success\",\"unique_tokens\":2}\n";
+    let request = json!({"req": {"path": path, "content": content}});
+    assert_eq!(
+        invoke(&webview, "export_summary_json", request).unwrap(),
+        Value::Null
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    assert_eq!(
+        invoke(&webview, "path_exists", json!({"path": path})).unwrap(),
+        true
+    );
 }
 
 #[test]

@@ -159,6 +159,64 @@ test("a slow start admits one run, and stale events cannot end its successor", a
   await until(() => app.query(".summary-main")?.textContent.includes("Run Canceled"), "cancellation report");
 });
 
+test("keyboard focus follows the exact run and terminal report, with one cancel request per job", async (t) => {
+  const cancelResponse = deferred();
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    cancel_job: () => cancelResponse.promise,
+  });
+  const workspace = app.query("main.workspace");
+  assert.deepEqual([...workspace.children].map((part) => part.classList[0]), ["workspace-main", "workspace-focus", "workspace-tools"]);
+  assert.deepEqual([...app.query(".workspace-main").children].map((part) => part.tagName), ["SECTION", "SECTION"]);
+
+  await app.startExact();
+  const cancel = app.query(".output-cancel-cta");
+  assert.equal(app.window.document.activeElement, cancel);
+  assert.equal(app.query(".workspace-main").hasAttribute("inert"), true);
+  assert.equal(app.query(".workspace-tools").hasAttribute("inert"), true);
+  cancel.click();
+  cancel.click();
+  assert.equal(app.sent("cancel_job").length, 1);
+  await until(() => cancel.getAttribute("aria-disabled") === "true", "Cancel is blocked while request is pending");
+  assert.equal(app.window.document.activeElement, cancel);
+
+  cancelResponse.resolve({ acknowledged: false });
+  await until(() => app.query("#exact-cancel-status").textContent.includes("Waiting for the result"), "late cancellation feedback appears in the running view");
+  app.events.push(
+    jobEvent("canceled", 1),
+    jobEvent("summary", 1, { summary: { job_id: 1, status: "canceled", output_path: defaultPath } }),
+  );
+  const summary = await until(() => app.query(".summary-main"), "terminal report shown");
+  assert.equal(app.window.document.activeElement, summary.querySelector("#summary-title"));
+  const open = app.button("OPEN OUTPUT", summary);
+  assert.equal(open.disabled, true);
+  open.click();
+  assert.equal(app.sent("open_output").length, 0);
+
+  app.button("CLOSE REPORT", summary).click();
+  await until(() => app.inputs() && app.window.document.activeElement === app.inputs(), "input focus restored after close");
+  assert.equal(app.query(".workspace-tools").hasAttribute("inert"), false);
+});
+
+test("temporary progress IPC failure is visible during a run and clears on recovery", async (t) => {
+  let interrupted = false;
+  const next = [];
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    next_events: () => {
+      if (interrupted) throw new Error("test IPC interruption");
+      return next.splice(0, 64);
+    },
+  });
+  await app.startExact();
+  interrupted = true;
+  const note = app.query("#exact-cancel-status");
+  await until(() => note.textContent.includes("Reconnecting"), "running view exposes lost IPC");
+  interrupted = false;
+  next.push(jobEvent("stage", 1, { stage: "WritingOutput" }));
+  await until(() => !note.textContent.includes("Reconnecting"), "recovering IPC clears the reconnecting status");
+});
+
 test("overwrite requires confirmation for the latest destination and retries only that path", async (t) => {
   const outcomes = ["Cancel", "Ok", "Ok"];
   const selections = ["/tmp/picked.csv"];
@@ -253,8 +311,12 @@ test("Cancel before a tool registers reaches its token before processing begins"
   });
   const panel = app.button("ANALYZE").closest("section");
   app.enter(panel.querySelector("textarea"), "/tmp/source.txt");
-  app.button("ANALYZE").click();
-  (await until(() => app.button("CANCEL", panel), "tool can be canceled during registration")).click();
+  const analyze = app.button("ANALYZE");
+  analyze.focus();
+  analyze.click();
+  const cancel = await until(() => app.button("CANCEL", panel), "tool can be canceled during registration");
+  assert.equal(app.window.document.activeElement, cancel);
+  cancel.click();
   assert.equal(app.sent("cancel_auxiliary_operation").length, 0);
   assert.equal(app.sent("run_frequency_analysis").length, 0);
 
@@ -264,6 +326,7 @@ test("Cancel before a tool registers reaches its token before processing begins"
   assert.equal(app.sent("cancel_auxiliary_operation")[0].operationId, first);
   assert.equal(app.sent("run_frequency_analysis")[0].operationId, first);
   assert.equal(app.button("CANCEL", panel), undefined);
+  assert.equal(app.window.document.activeElement, analyze);
 
   app.button("ANALYZE").click();
   await until(() => panel.textContent.includes("1 unique"), "a later operation completes normally");

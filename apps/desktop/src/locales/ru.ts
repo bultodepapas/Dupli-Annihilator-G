@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const ru: Dictionary = {
+  "button.dismiss_update": "Закрыть уведомление об обновлении",
+  "field.word_length_min": "Минимальная длина слова",
+  "field.word_length_max": "Максимальная длина слова",
+  "validation.word_length_range": "Введите целые числа от 1 до 10. Минимум не может быть больше максимума.",
+  "message.cancel_unavailable": "Отмена больше недоступна. Ожидается результат.",
+  "message.telemetry_disconnected": "Отслеживание в реальном времени недоступно. Восстанавливаем связь…",
+  "metric.stage_progress": "Ход этапа",
   "lang.name": "Русский",
   "app.subtitle": "Панель управления Tauri",
   "status.idle": "ОЖИДАНИЕ",

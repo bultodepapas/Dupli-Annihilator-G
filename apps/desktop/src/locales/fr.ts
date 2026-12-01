@@ -1,6 +1,13 @@
 import type { Dictionary } from "./en";
 
 export const fr: Dictionary = {
+  "button.dismiss_update": "Fermer l’avis de mise à jour",
+  "field.word_length_min": "Longueur minimale du mot",
+  "field.word_length_max": "Longueur maximale du mot",
+  "validation.word_length_range": "Utilisez des entiers de 1 à 10. Le minimum doit être inférieur ou égal au maximum.",
+  "message.cancel_unavailable": "L’annulation n’est plus possible. En attente du résultat.",
+  "message.telemetry_disconnected": "Le suivi en direct est indisponible. Reconnexion…",
+  "metric.stage_progress": "Progression de l’étape",
   "lang.name": "Francais",
   "app.subtitle": "Panneau de controle desktop Tauri",
   "status.idle": "INACTIF",
