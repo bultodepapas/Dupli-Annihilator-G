@@ -85,6 +85,7 @@ Implementation notes:
 ## Test the desktop app
 
 - `npm --prefix apps/desktop test` builds the frontend and exercises its UI with mocked desktop IPC.
+- From this directory, run `npx playwright-core install --only-shell chromium` once, then `npm run test:layout` to check the rendered interface at six window sizes. The [Mac desktop UI audit](../../docs/DESKTOP_UI_AUDIT_2026-12-01.md) records the native comparison.
 - `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked` exercises the Tauri command bridge and the background worker.
 
 The report JSON keeps its existing `summary` fields and adds the original backend summary as `rawSummary`, with a `rawSummarySchemaVersion` field. The original summary includes Auto planning diagnostics when the runner makes an Auto decision.

@@ -135,6 +135,7 @@ type RunSummary = {
   mode: string;
   modeEffective: string;
   ordering: string;
+  orderingEffective: string;
   diskAlphabeticalMode: string | null;
   diskBuckets: number | null;
   diskRunBytes: number | null;
@@ -194,6 +195,7 @@ const DEFAULT_FORM: FormState = {
   diskRunBytes: 256 * 1024 * 1024,
 };
 
+const EXAMPLE_FOLDER = navigator.platform.startsWith("Win") ? "C:\\data\\" : "/tmp/";
 const LOCALE_STORAGE_KEY = "dupli.locale";
 const INT_FORMAT = new Intl.NumberFormat();
 
@@ -243,6 +245,8 @@ const SEPARATOR_PRESETS: SeparatorPreset[] = [
 ];
 
 const NEXT_EVENTS_REQ = { req: { maxEvents: 64, timeoutMs: 0 } } as const;
+const ACTIVE_POLL_MS = 300;
+const IDLE_POLL_MS = 3_000;
 
 // ─── Job state management ─────────────────────────────────────────────────────
 
@@ -252,6 +256,7 @@ type JobState = {
   progress: ProgressSnapshot;
   message: string;
   lastSummary: RunSummary | null;
+  awaitingSummary: boolean;
 };
 
 type JobAction =
@@ -262,6 +267,7 @@ type JobAction =
   | { type: "event_stage"; jobId: number; stage: string }
   | { type: "event_finished"; jobId: number; runStatus: "done" | "error" | "canceled"; message: string }
   | { type: "event_summary"; jobId: number; summary: RunSummary }
+  | { type: "summary_wait_expired"; jobId: number }
   | { type: "set_message"; message: string }
   | { type: "reset_summary" }
   | { type: "reset_job"; message: string }
@@ -273,6 +279,7 @@ const INITIAL_JOB_STATE: JobState = {
   progress: EMPTY_PROGRESS,
   message: t(INITIAL_LOCALE, "message.idle"),
   lastSummary: null,
+  awaitingSummary: false,
 };
 
 function jobReducer(state: JobState, action: JobAction): JobState {
@@ -288,6 +295,7 @@ function jobReducer(state: JobState, action: JobAction): JobState {
         progress: EMPTY_PROGRESS,
         message: action.message,
         lastSummary: null,
+        awaitingSummary: false,
       };
     case "job_invoke_err":
       return { ...state, runStatus: state.runStatus === "running" ? "running" : "error", message: action.message };
@@ -308,12 +316,17 @@ function jobReducer(state: JobState, action: JobAction): JobState {
           stageItemsTotal: 0,
           currentInputPath: null,
           progressPpm: null,
+          etaMs: null,
         },
       };
     case "event_finished":
-      return { ...state, runStatus: action.runStatus, message: action.message };
+      return state.runStatus === "running"
+        ? { ...state, runStatus: action.runStatus, message: action.message, awaitingSummary: state.lastSummary === null }
+        : state;
     case "event_summary":
-      return { ...state, lastSummary: action.summary };
+      return { ...state, lastSummary: action.summary, awaitingSummary: false };
+    case "summary_wait_expired":
+      return { ...state, awaitingSummary: false };
     case "set_message":
       return { ...state, message: action.message };
     case "reset_summary":
@@ -450,6 +463,7 @@ function parseRunSummary(raw: Record<string, unknown>): RunSummary | null {
     mode: asString(raw.mode),
     modeEffective: asString(raw.mode_effective),
     ordering: asString(raw.ordering),
+    orderingEffective: asString(raw.ordering_effective) || asString(raw.ordering),
     diskAlphabeticalMode: raw.disk_alphabetical_mode ? asString(raw.disk_alphabetical_mode) : null,
     diskBuckets: raw.disk_buckets === null || raw.disk_buckets === undefined ? null : asNumber(raw.disk_buckets),
     diskRunBytes:
@@ -537,6 +551,16 @@ function computeProgressPercent(progress: ProgressSnapshot, runStatus: RunStatus
 
 function stageLabelKey(stage: string): I18nKey | null {
   switch (stage) {
+    case "Planning":
+      return "stage.planning";
+    case "PartitioningBuckets":
+      return "stage.partitioning";
+    case "ReducingBuckets":
+      return "stage.reducing";
+    case "GeneratingRuns":
+      return "stage.generating_runs";
+    case "MergingRuns":
+      return "stage.merging_runs";
     case "ExtractingText":
       return "stage.extracting_text";
     case "Tokenizing":
@@ -570,7 +594,7 @@ function formatStageLabel(
   return key ? tr(key) : humanizeStage(stage);
 }
 
-function runningNarrativeKey(stage: string): I18nKey {
+function runningNarrativeKey(stage: string): I18nKey | null {
   switch (stage) {
     case "ExtractingText":
       return "running.narrative.extracting_text";
@@ -582,16 +606,12 @@ function runningNarrativeKey(stage: string): I18nKey {
       return "running.narrative.writing_output";
     case "Finalizing":
       return "running.narrative.finalizing";
-    default:
+    case "-":
+    case "Planning":
       return "running.subline";
+    default:
+      return null;
   }
-}
-
-function formatRunningNarrative(
-  stage: string,
-  tr: (key: I18nKey, params?: Record<string, string | number>) => string,
-): string {
-  return tr(runningNarrativeKey(stage));
 }
 
 function formatIsoLocal(iso: string): string {
@@ -911,6 +931,8 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
 type HeaderProps = {
   locale: Locale;
   updateStatus: UpdateStatus;
+  updateMessage: string;
+  canCheckForUpdates: boolean;
   availableUpdate: AvailableUpdate | null;
   runStatus: RunStatus;
   isFocusMode: boolean;
@@ -922,6 +944,8 @@ type HeaderProps = {
 const Header = React.memo(function Header({
   locale,
   updateStatus,
+  updateMessage,
+  canCheckForUpdates,
   availableUpdate,
   runStatus,
   isFocusMode,
@@ -933,13 +957,13 @@ const Header = React.memo(function Header({
     <header className={`topbar ${isFocusMode ? "topbar-focus" : ""}`}>
       <div>
         <h1>Dupli-Annihilator-G</h1>
-        <p className="subtitle">{tr("app.subtitle")}</p>
+        <p className="subtitle" role="status">{updateMessage || tr("app.subtitle")}</p>
       </div>
       <div className="topbar-actions">
         <button
           className="secondary topbar-btn"
           type="button"
-          disabled={updateStatus === "checking" || updateStatus === "downloading"}
+          disabled={!canCheckForUpdates || updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "ready_to_restart"}
           onClick={onCheckForUpdates}
         >
           {updateStatus === "checking" ? tr("button.checking_updates") : tr("button.check_updates")}
@@ -1049,6 +1073,66 @@ const UpdateBanner = React.memo(function UpdateBanner({
 
 // ─── SummaryScreen ────────────────────────────────────────────────────────────
 
+const TABLE_PAGE_SIZE = 100;
+
+type PagedTableProps<Row> = {
+  rows: readonly Row[];
+  headingId: string;
+  scrollClassName: string;
+  tr: (key: I18nKey, params?: Record<string, string | number>) => string;
+  render: (rows: readonly Row[], firstIndex: number) => React.ReactNode;
+};
+
+function PagedTable<Row>({ rows, headingId, scrollClassName, tr, render }: PagedTableProps<Row>) {
+  const [selection, setSelection] = React.useState({ source: rows, page: 0 });
+  const page = selection.source === rows ? selection.page : 0;
+  if (selection.source !== rows) setSelection({ source: rows, page });
+
+  const regionId = React.useId();
+  const scrollingRegion = React.useRef<HTMLDivElement>(null);
+  const firstIndex = page * TABLE_PAGE_SIZE;
+  const endIndex = Math.min(firstIndex + TABLE_PAGE_SIZE, rows.length);
+  const atFirstPage = firstIndex === 0;
+  const atLastPage = endIndex === rows.length;
+
+  React.useLayoutEffect(() => {
+    if (scrollingRegion.current) scrollingRegion.current.scrollTop = 0;
+  }, [page, rows]);
+
+  return (
+    <>
+      <div id={regionId} ref={scrollingRegion} className={scrollClassName} role="region" aria-labelledby={headingId} tabIndex={0}>
+        {render(rows.slice(firstIndex, endIndex), firstIndex)}
+      </div>
+      {rows.length > TABLE_PAGE_SIZE && (
+        <nav className="button-row table-pagination" aria-labelledby={headingId}>
+          <button
+            type="button"
+            className="secondary"
+            aria-controls={regionId}
+            aria-disabled={atFirstPage}
+            onClick={() => { if (!atFirstPage) setSelection({ source: rows, page: page - 1 }); }}
+          >
+            {tr("pagination.previous")}
+          </button>
+          <p className="message" role="status">
+            {tr("pagination.rows", { first: formatInt(firstIndex + 1), last: formatInt(endIndex), total: formatInt(rows.length) })}
+          </p>
+          <button
+            type="button"
+            className="secondary"
+            aria-controls={regionId}
+            aria-disabled={atLastPage}
+            onClick={() => { if (!atLastPage) setSelection({ source: rows, page: page + 1 }); }}
+          >
+            {tr("pagination.next")}
+          </button>
+        </nav>
+      )}
+    </>
+  );
+}
+
 type SummaryScreenProps = {
   summary: RunSummary;
   titleRef: React.RefObject<HTMLHeadingElement>;
@@ -1088,6 +1172,15 @@ const SummaryScreen = React.memo(function SummaryScreen({
   onReset,
   onRunAgain,
 }: SummaryScreenProps) {
+  const orderingLabels: Record<string, I18nKey | undefined> = {
+    preserve_first_seen: "option.ordering.preserve_first_seen",
+    alphabetical: "option.ordering.alphabetical",
+    unordered_fast: "option.ordering.unordered_fast",
+    bucket_local_first_seen: "ordering.bucket_first",
+    bucket_local_alphabetical: "ordering.bucket_alpha",
+  };
+  const orderingKey = orderingLabels[summary.orderingEffective];
+  const displayOrdering = orderingKey ? tr(orderingKey) : humanizeStage(summary.orderingEffective);
   const reductionBarWidth = `${Math.min(100, Math.max(0, summary.reductionPct))}%`;
 
   return (
@@ -1101,14 +1194,14 @@ const SummaryScreen = React.memo(function SummaryScreen({
               jobId: summary.jobId,
               timestamp: formatIsoLocal(summary.finishedAt),
               mode: prettyMode(summary),
-              ordering: summary.ordering,
+              ordering: displayOrdering,
             })}
           </p>
         </div>
         <div className={`summary-badge ${summaryBadge.cls}`}>{summaryBadge.text}</div>
       </header>
 
-      <div className="summary-body">
+      <div className="summary-body" role="region" aria-labelledby="summary-title" tabIndex={0}>
         <div className="summary-grid">
           {/* Card 1: Key Results */}
           <section className="card summary-card">
@@ -1166,7 +1259,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
               <div>{tr("summary.metric.input_bytes")}</div>
               <div>{formatBytes(summary.inputBytesTotal)}</div>
               <div>{tr("summary.metric.mode_ordering")}</div>
-              <div>{prettyMode(summary)} / {summary.ordering}</div>
+              <div>{prettyMode(summary)} / {displayOrdering}</div>
               <div>{tr("summary.metric.normalization")}</div>
               <div>
                 trim={summary.trim ? "on" : "off"} | drop_empty={summary.dropEmpty ? "on" : "off"}
@@ -1197,7 +1290,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
                 <div className="summary-stage-table">
                   {summaryTopStages.map(([stage, duration]) => (
                     <div key={stage} className="summary-stage-row summary-stage-top">
-                      <span>{stage}</span>
+                      <span>{formatStageLabel(stage, tr)}</span>
                       <strong>{formatElapsed(duration)}</strong>
                     </div>
                   ))}
@@ -1209,7 +1302,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
                 <div className="summary-stage-table">
                   {summaryStageRows.slice(3).map(([stage, duration]) => (
                     <div key={stage} className="summary-stage-row">
-                      <span>{stage}</span>
+                      <span>{formatStageLabel(stage, tr)}</span>
                       <span>{formatElapsed(duration)}</span>
                     </div>
                   ))}
@@ -1237,42 +1330,44 @@ const SummaryScreen = React.memo(function SummaryScreen({
 
         {(summary.perFile !== undefined) && (
           <section className="card summary-card">
-            <h3>{tr("summary.section.per_file")}</h3>
+            <h3 id="per-file-results-title">{tr("summary.section.per_file")}</h3>
             {summary.perFile && summary.perFile.length > 0 ? (
-              <div className="summary-per-file-table">
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.85rem" }}>
+              <PagedTable rows={summary.perFile} headingId="per-file-results-title" scrollClassName="summary-per-file-table" tr={tr} render={(pageRows, start) => (
+                <table aria-labelledby="per-file-results-title" style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.85rem" }}>
                   <thead>
                     <tr>
-                      <th style={{ textAlign: "left", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.file")}</th>
-                      <th style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.size")}</th>
-                      <th style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.tokens_seen")}</th>
-                      <th style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.duplicates")}</th>
-                      <th style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.unique_new")}</th>
+                      <th style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{tr("freq.col_rank")}</th>
+                      <th style={{ textAlign: "start", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.file")}</th>
+                      <th style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.size")}</th>
+                      <th style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.tokens_seen")}</th>
+                      <th style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.duplicates")}</th>
+                      <th style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.unique_new")}</th>
                       {summary.dropLengthMin !== null && (
-                        <th style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.filtered")}</th>
+                        <th style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{tr("summary.per_file.filtered")}</th>
                       )}
                     </tr>
                   </thead>
                   <tbody>
-                    {summary.perFile.map((f) => (
+                    {pageRows.map((f, index) => (
                       <tr key={f.path} style={{ borderTop: "1px solid rgba(255,255,255,0.07)" }}>
+                        <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{formatInt(start + index + 1)}</td>
                         <td style={{ padding: "0.3rem 0.5rem", wordBreak: "break-all" }}>
-                          <code dir="auto">{f.path.split(/[\\/]/).pop() ?? f.path}</code>
+                          <code dir="auto">{f.path}</code>
                         </td>
-                        <td style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>
+                        <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>
                           {f.fileBytes !== null ? formatBytes(f.fileBytes) : "—"}
                         </td>
-                        <td style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{formatInt(f.tokensSeen)}</td>
-                        <td style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{formatInt(f.duplicates)}</td>
-                        <td style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{formatInt(f.uniqueNew)}</td>
+                        <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{formatInt(f.tokensSeen)}</td>
+                        <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{formatInt(f.duplicates)}</td>
+                        <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{formatInt(f.uniqueNew)}</td>
                         {summary.dropLengthMin !== null && (
-                          <td style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>{formatInt(f.filteredByLength)}</td>
+                          <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{formatInt(f.filteredByLength)}</td>
                         )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
-              </div>
+              )} />
             ) : (
               <div className="summary-empty">{tr("summary.per_file.not_collected")}</div>
             )}
@@ -1352,7 +1447,7 @@ const InputSection = React.memo(function InputSection({
             value={form.inputsText}
             onChange={(e) => onFormChange((f) => ({ ...f, inputsText: e.target.value }))}
             rows={8}
-            placeholder={tr("placeholder.inputs")}
+            placeholder={`${EXAMPLE_FOLDER}words.txt\n${EXAMPLE_FOLDER}book.pdf`}
           />
           <div className="drop-hint" id="input-drop-hint">{tr("hint.drop_files")}</div>
         </div>
@@ -1363,7 +1458,7 @@ const InputSection = React.memo(function InputSection({
           dir="ltr"
           value={form.outputPath}
           onChange={(e) => onOutputPathChange(e.target.value)}
-          placeholder={tr("placeholder.output")}
+          placeholder={`${EXAMPLE_FOLDER}result.txt`}
         />
       </label>
       <div className="button-row compact">
@@ -1583,7 +1678,7 @@ const OutputSection = React.memo(function OutputSection({
   onCancelJob,
 }: OutputSectionProps) {
   const stageLabel = progress.stage === "-" ? tr("message.starting") : formatStageLabel(progress.stage, tr);
-  const runningNarrative = formatRunningNarrative(progress.stage, tr);
+  const narrativeKey = runningNarrativeKey(progress.stage);
   const configToggle = (enabled: boolean) => tr(enabled ? "common.on" : "common.off");
 
   if (isFocusMode) {
@@ -1592,8 +1687,8 @@ const OutputSection = React.memo(function OutputSection({
         <div className="output-focus-layout">
           <div className="output-focus-header-grid">
             <div className="output-focus-hero">
-              <h2 className="output-focus-title" aria-live="polite">{stageLabel}</h2>
-              <p className="output-focus-copy">{runningNarrative}</p>
+              <h2 id="execution-title" className="output-focus-title" aria-live="polite">{stageLabel}</h2>
+              {narrativeKey && <p className="output-focus-copy">{tr(narrativeKey)}</p>}
             </div>
 
             <section className="output-focus-section output-focus-target-shell">
@@ -1676,7 +1771,7 @@ const OutputSection = React.memo(function OutputSection({
 
   return (
     <section className="card output-card">
-      <h2>{tr("section.output")}</h2>
+      <h2 id="output-title">{tr("section.output")}</h2>
       <label className="field">
         <span>{tr("field.separator")}</span>
         <input
@@ -2156,7 +2251,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
           {freqResult.entries.length === 0 ? (
             <p className="summary-empty">{tr("freq.no_results")}</p>
           ) : (
-            <div className="freq-table-wrap">
+            <PagedTable rows={freqResult.entries} headingId="frequency-results-title" scrollClassName="freq-table-wrap" tr={tr} render={(pageRows, start) => (
               <table className="freq-table" aria-labelledby="frequency-results-title">
                 <thead>
                   <tr>
@@ -2166,16 +2261,16 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {freqResult.entries.map((e, i) => (
+                  {pageRows.map((e, index) => (
                     <tr key={e.token} className="freq-row">
-                      <td className="freq-td freq-rank">{i + 1}</td>
+                      <td className="freq-td freq-rank">{formatInt(start + index + 1)}</td>
                       <td className="freq-td freq-token" dir="auto">{e.token}</td>
                       <td className="freq-td freq-count">{e.count.toLocaleString()}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </div>
+            )} />
           )}
         </>
       )}
@@ -2312,6 +2407,7 @@ function App() {
   const [appInfo, setAppInfo] = React.useState<AppInfo | null>(null);
   const [jobState, dispatch] = React.useReducer(jobReducer, INITIAL_JOB_STATE);
   const [reportMessage, setReportMessage] = React.useState("");
+  const [runtimeReady, setRuntimeReady] = React.useState(false);
   const [cancelFeedback, setCancelFeedback] = React.useState<{ jobId: number; message: string; locked: boolean } | null>(null);
   const [telemetryFeedback, setTelemetryFeedback] = React.useState("");
   const [inputsDragActive, setInputsDragActive] = React.useState(false);
@@ -2320,6 +2416,7 @@ function App() {
   const [auxiliaryCancelPending, setAuxiliaryCancelPending] = React.useState(false);
   const [auxiliaryCancelMessage, setAuxiliaryCancelMessage] = React.useState("");
   const [updateStatus, setUpdateStatus] = React.useState<UpdateStatus>("idle");
+  const [updateMessage, setUpdateMessage] = React.useState("");
   const [availableUpdate, setAvailableUpdate] = React.useState<AvailableUpdate | null>(null);
   const [updateDownloadPct, setUpdateDownloadPct] = React.useState<number | null>(null);
   const [updaterInstallReady, setUpdaterInstallReady] = React.useState(false);
@@ -2381,7 +2478,7 @@ function App() {
   const auxiliaryOriginRef = React.useRef<HTMLButtonElement | null>(null);
 
   // Destructure for convenience in derived values and callbacks.
-  const { runStatus, jobId, progress, message, lastSummary } = jobState;
+  const { runStatus, jobId, progress, message, lastSummary, awaitingSummary } = jobState;
   const activeJobId = runStatus === "running" ? jobId : null;
 
   const parsedInputs = React.useMemo(() => parseInputs(form.inputsText), [form.inputsText]);
@@ -2412,18 +2509,18 @@ function App() {
   const summaryTopStages = React.useMemo(() => summaryStageRows.slice(0, 3), [summaryStageRows]);
 
   const workPending = pendingOperation !== null;
-  const workUnavailable = workPending || runStatus === "running" || updateStatus === "downloading";
+  const isFocusMode = runStatus === "running" || awaitingSummary;
+  const workUnavailable = workPending || isFocusMode || updateStatus === "downloading";
   const workUnavailableRef = React.useRef(workUnavailable);
   React.useLayoutEffect(() => { workUnavailableRef.current = workUnavailable; }, [workUnavailable]);
   const canRun = !workUnavailable && validationErrors.length === 0;
   const currentCancel = cancelFeedback?.jobId === activeJobId ? cancelFeedback : null;
   const canCancel = activeJobId !== null && !currentCancel?.locked;
-  const runFeedback = [currentCancel?.message, telemetryFeedback].filter(Boolean).join(" ");
-  const isFocusMode = runStatus === "running";
+  const runFeedback = [awaitingSummary ? message : currentCancel?.message, telemetryFeedback].filter(Boolean).join(" ");
   const exactFormLocked = isFocusMode || pendingOperation === "start";
 
   const beginWork = React.useCallback((operation: "start" | "tool" = "tool") => {
-    if (workPendingRef.current || updateTransitionRef.current || runStatus === "running") return false;
+    if (workPendingRef.current || updateTransitionRef.current || isFocusMode) return false;
     workPendingRef.current = true;
     if (operation === "tool" && document.activeElement instanceof HTMLButtonElement && document.activeElement.hasAttribute("data-tool-action")) {
       auxiliaryOriginRef.current = document.activeElement;
@@ -2431,7 +2528,7 @@ function App() {
     setPendingOperation(operation);
     setInputsDragActive(false);
     return true;
-  }, [runStatus]);
+  }, [isFocusMode]);
 
   const finishWork = React.useCallback(() => {
     workPendingRef.current = false;
@@ -2504,7 +2601,7 @@ function App() {
       const lines: string[] = [];
       lines.push("MISSION REPORT");
       lines.push(
-        `${summary.status.toUpperCase()} | ${prettyMode(summary)} | ${summary.ordering} | ${summary.diskAlphabeticalMode ?? "-"}`,
+        `${summary.status.toUpperCase()} | ${prettyMode(summary)} | ${summary.orderingEffective} | ${summary.diskAlphabeticalMode ?? "-"}`,
       );
       lines.push(`job_id: ${summary.jobId}`);
       lines.push(`finished_at: ${summary.finishedAt}`);
@@ -2552,13 +2649,6 @@ function App() {
       return { ...prev, inputsText: deduped.join("\n") };
     });
   }, []);
-
-  const syncRuntimeState = React.useCallback(async () => {
-    const state = await invoke<RuntimeState>("get_runtime_state");
-    if (!startPendingRef.current && state.isRunning && state.activeJobId !== null) {
-      dispatch({ type: "sync_runtime", activeJobId: state.activeJobId });
-    }
-  }, [dispatch]);
 
   React.useEffect(() => {
     document.documentElement.lang = locale;
@@ -2675,12 +2765,34 @@ function App() {
 
   React.useEffect(() => {
     if (!isTauri()) return;
-    void invoke<AppInfo>("get_app_info").then(setAppInfo).catch(() => null);
-    void syncRuntimeState().catch(() => null);
+    let disposed = false;
+    void invoke<AppInfo>("get_app_info").then((info) => {
+      if (!disposed) setAppInfo(info);
+    }).catch(() => null);
     loadDefaultOutputPath();
-    const timer = window.setInterval(pollEvents, 300);
+    void invoke<RuntimeState>("get_runtime_state").then((state) => {
+      if (!disposed && !startPendingRef.current && state.isRunning && state.activeJobId !== null) {
+        dispatch({ type: "sync_runtime", activeJobId: state.activeJobId });
+      }
+    }).catch(() => null).then(() => {
+      if (disposed) return;
+      setRuntimeReady(true);
+      pollEvents();
+    });
+    return () => { disposed = true; };
+  }, [loadDefaultOutputPath, pollEvents]);
+
+  React.useEffect(() => {
+    if (!runtimeReady) return;
+    const timer = window.setInterval(pollEvents, isFocusMode ? ACTIVE_POLL_MS : IDLE_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [loadDefaultOutputPath, pollEvents, syncRuntimeState]);
+  }, [isFocusMode, pollEvents, runtimeReady]);
+
+  React.useEffect(() => {
+    if (!awaitingSummary || jobId === null) return;
+    const timer = window.setTimeout(() => dispatch({ type: "summary_wait_expired", jobId }), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [awaitingSummary, jobId]);
 
   // ── Event handlers ──────────────────────────────────────────────────────────
 
@@ -2981,17 +3093,18 @@ function App() {
   }, [dispatch, loadDefaultOutputPath]);
 
   // checkForUpdates uses localeRef so it doesn't depend on tr — stable as long as appVersion is stable.
-  const checkForUpdates = React.useCallback(async () => {
+  const checkForUpdates = React.useCallback(async (reportFeedback = true) => {
     if (!appInfo?.appVersion || updateCheckingRef.current || updateTransitionRef.current || updateRestartReadyRef.current) {
       return;
     }
 
+    const announce = (message: string) => { if (reportFeedback) setUpdateMessage(message); };
     updateCheckingRef.current = true;
     closeUpdate(updateHandleRef.current);
     updateHandleRef.current = null;
     setUpdaterInstallReady(false);
     setUpdateStatus("checking");
-    dispatch({ type: "set_message", message: t(localeRef.current, "message.update_checking") });
+    announce(t(localeRef.current, "message.update_checking"));
 
     let candidate: Update | null = null;
     try {
@@ -3022,24 +3135,15 @@ function App() {
         setUpdateStatus("available");
         setUpdaterInstallReady(!majorUpgrade);
         if (majorUpgrade) {
-          dispatch({
-            type: "set_message",
-            message: t(localeRef.current, "message.update_major_manual_only", { version: normalizedVersion }),
-          });
+          announce(t(localeRef.current, "message.update_major_manual_only", { version: normalizedVersion }));
         } else {
-          dispatch({
-            type: "set_message",
-            message: t(localeRef.current, "message.update_available", { version: normalizedVersion }),
-          });
+          announce(t(localeRef.current, "message.update_available", { version: normalizedVersion }));
         }
       } else {
         setAvailableUpdate(null);
         setUpdateStatus("up_to_date");
         setUpdaterInstallReady(false);
-        dispatch({
-          type: "set_message",
-          message: t(localeRef.current, "message.update_up_to_date", { version: appInfo.appVersion }),
-        });
+        announce(t(localeRef.current, "message.update_up_to_date", { version: appInfo.appVersion }));
       }
     } catch (err) {
       try {
@@ -3048,47 +3152,42 @@ function App() {
           setBannerDismissed(false);
           setAvailableUpdate(fallbackUpdate);
           setUpdateStatus("available");
-          dispatch({
-            type: "set_message",
-            message: fallbackUpdate.isMajor
-              ? t(localeRef.current, "message.update_major_manual_only", { version: fallbackUpdate.version })
-              : t(localeRef.current, "message.update_auto_unavailable"),
-          });
-          return;
+          announce(fallbackUpdate.isMajor
+            ? t(localeRef.current, "message.update_major_manual_only", { version: fallbackUpdate.version })
+            : t(localeRef.current, "message.update_available", { version: fallbackUpdate.version }));
+        } else {
+          setAvailableUpdate(null);
+          setUpdateStatus("up_to_date");
+          announce(t(localeRef.current, "message.update_up_to_date", { version: appInfo.appVersion }));
         }
+        return;
       } catch {
         // Fall through to the generic error state below.
       }
 
       setUpdateStatus("error");
       setAvailableUpdate(null);
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.update_check_failed", { detail: commandErrorMessage(err) }),
-      });
+      announce(t(localeRef.current, "message.update_check_failed", { detail: commandErrorMessage(err) }));
     } finally {
       closeUpdate(candidate);
       updateCheckingRef.current = false;
     }
-  }, [appInfo?.appVersion, dispatch]);
+  }, [appInfo?.appVersion]);
 
   const openLatestReleasePage = React.useCallback(async () => {
     const targetUrl = availableUpdate?.url ?? GITHUB_LATEST_RELEASE_URL;
     try {
       await invoke("open_external_url", { req: { url: targetUrl } });
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.open_release_failed", { detail: commandErrorMessage(err) }),
-      });
+      setUpdateMessage(t(localeRef.current, "message.open_release_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [availableUpdate, dispatch]);
+  }, [availableUpdate]);
 
   const installAvailableUpdate = React.useCallback(async () => {
     const update = updateHandleRef.current;
     if (!availableUpdate || availableUpdate.isMajor || !update || updateCheckingRef.current || updateTransitionRef.current) return;
-    if (runStatus === "running" || workPendingRef.current) {
-      dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+    if (isFocusMode || workPendingRef.current) {
+      setUpdateMessage(t(localeRef.current, "message.update_install_blocked_running"));
       return;
     }
 
@@ -3096,17 +3195,14 @@ function App() {
     try {
       const runtime = await invoke<RuntimeState>("get_runtime_state");
       if (runtime.isRunning) {
-        dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+        setUpdateMessage(t(localeRef.current, "message.update_install_blocked_running"));
         return;
       }
       updateHandleRef.current = null;
       setUpdaterInstallReady(false);
       setUpdateStatus("downloading");
       setUpdateDownloadPct(0);
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.update_installing", { version: availableUpdate.version }),
-      });
+      setUpdateMessage(t(localeRef.current, "message.update_installing", { version: availableUpdate.version }));
 
       let downloaded = 0;
       let contentLength = 0;
@@ -3133,48 +3229,39 @@ function App() {
 
       updateRestartReadyRef.current = true;
       setUpdateStatus("ready_to_restart");
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.update_ready_restart", { version: availableUpdate.version }),
-      });
+      setUpdateMessage(t(localeRef.current, "message.update_ready_restart", { version: availableUpdate.version }));
     } catch (err) {
       setUpdateStatus("error");
       setUpdateDownloadPct(null);
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.update_install_failed", { detail: commandErrorMessage(err) }),
-      });
+      setUpdateMessage(t(localeRef.current, "message.update_install_failed", { detail: commandErrorMessage(err) }));
       await openLatestReleasePage();
     } finally {
       if (updateHandleRef.current !== update) closeUpdate(update);
       updateTransitionRef.current = false;
     }
-  }, [availableUpdate, runStatus, dispatch, openLatestReleasePage]);
+  }, [availableUpdate, isFocusMode, openLatestReleasePage]);
 
   const restartToApplyUpdate = React.useCallback(async () => {
     if (!updateRestartReadyRef.current || updateTransitionRef.current) return;
-    if (runStatus === "running" || workPendingRef.current) {
-      dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+    if (isFocusMode || workPendingRef.current) {
+      setUpdateMessage(t(localeRef.current, "message.update_install_blocked_running"));
       return;
     }
     updateTransitionRef.current = true;
     try {
       const runtime = await invoke<RuntimeState>("get_runtime_state");
       if (runtime.isRunning) {
-        dispatch({ type: "set_message", message: t(localeRef.current, "message.update_install_blocked_running") });
+        setUpdateMessage(t(localeRef.current, "message.update_install_blocked_running"));
         return;
       }
-      dispatch({ type: "set_message", message: t(localeRef.current, "message.update_restarting") });
+      setUpdateMessage(t(localeRef.current, "message.update_restarting"));
       await relaunch();
     } catch (err) {
-      dispatch({
-        type: "set_message",
-        message: t(localeRef.current, "message.update_restart_failed", { detail: commandErrorMessage(err) }),
-      });
+      setUpdateMessage(t(localeRef.current, "message.update_restart_failed", { detail: commandErrorMessage(err) }));
     } finally {
       updateTransitionRef.current = false;
     }
-  }, [dispatch, runStatus]);
+  }, [isFocusMode]);
 
   React.useEffect(() => () => {
     closeUpdate(updateHandleRef.current);
@@ -3447,7 +3534,7 @@ function App() {
     }
     updateAutoCheckedRef.current = true;
     const timer = window.setTimeout(() => {
-      void checkForUpdates();
+      void checkForUpdates(false);
     }, 1200);
     return () => window.clearTimeout(timer);
   }, [appInfo?.appVersion, checkForUpdates]);
@@ -3496,6 +3583,8 @@ function App() {
       <Header
         locale={locale}
         updateStatus={updateStatus}
+        updateMessage={updateMessage}
+        canCheckForUpdates={!!appInfo?.appVersion}
         availableUpdate={availableUpdate}
         runStatus={runStatus}
         isFocusMode={isFocusMode}
@@ -3571,7 +3660,11 @@ function App() {
               />
             </div>
 
-            <aside ref={workspaceFocusRef} className={`workspace-focus ${isFocusMode ? "workspace-focus-active" : ""}`}>
+            <aside
+              ref={workspaceFocusRef}
+              className={`workspace-focus ${isFocusMode ? "workspace-focus-active" : ""}`}
+              aria-labelledby={isFocusMode ? "execution-title" : "output-title"}
+            >
               <OutputSection
                 form={form}
                 runStatus={runStatus}

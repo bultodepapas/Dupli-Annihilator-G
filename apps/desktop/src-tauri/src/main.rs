@@ -200,7 +200,9 @@ async fn next_events(
         return Ok(read_events(&state.backend, timeout, max_events));
     }
     let Some(guard) = BusyGuard::try_acquire(&state.waiting_for_events) else {
-        return Err("Another event request is already waiting.".to_string());
+        // A waiting reader already owns the blocking slot. A second consumer can
+        // still take queued events and receives the same batch shape when empty.
+        return Ok(read_events(&state.backend, Duration::ZERO, max_events));
     };
     let backend = Arc::clone(&state.backend);
     run_system_operation(move || {

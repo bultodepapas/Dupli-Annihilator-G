@@ -113,10 +113,7 @@ fn one_timed_poll_leaves_immediate_dashboard_polls_available() {
             json!({"req": {"maxEvents": 1, "timeoutMs": timeout}}),
         )
     };
-    assert_eq!(
-        poll(1).unwrap_err(),
-        "Another event request is already waiting."
-    );
+    assert_eq!(poll(1).unwrap(), json!([]));
     assert_eq!(poll(0).unwrap(), json!([]));
     drop(waiting);
     assert_eq!(poll(1).unwrap(), json!([]));

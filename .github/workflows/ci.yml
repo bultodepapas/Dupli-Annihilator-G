@@ -43,6 +43,11 @@ jobs:
           cache-dependency-path: apps/desktop/package-lock.json
       - run: npm ci --prefix apps/desktop
       - run: npm test --prefix apps/desktop
+      - name: Check desktop controls at laptop and compact window sizes
+        working-directory: apps/desktop
+        run: |
+          npx playwright-core install --with-deps --only-shell chromium
+          node --test tests/layout.test.mjs
       - run: sudo apt-get update && sudo apt-get install -y minisign
       - run: node --test scripts/release/updater-assets.test.mjs scripts/release/prepare-release.test.mjs
       - run: bash scripts/ci/verify-release-consistency.sh

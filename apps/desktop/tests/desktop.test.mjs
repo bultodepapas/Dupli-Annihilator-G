@@ -35,6 +35,18 @@ async function mount(t, commands = {}) {
   const { window } = dom;
   const calls = [];
   const events = [];
+  const intervals = new Map();
+  const schedule = window.setInterval.bind(window);
+  const clear = window.clearInterval.bind(window);
+  window.setInterval = (callback, ms, ...args) => {
+    const id = schedule(callback, ms, ...args);
+    intervals.set(id, ms);
+    return id;
+  };
+  window.clearInterval = (id) => {
+    intervals.delete(id);
+    clear(id);
+  };
   const callbacks = new Map();
   const listeners = new Map();
   let nextId = 1;
@@ -93,7 +105,7 @@ async function mount(t, commands = {}) {
   const output = await until(() => query(".drop-zone")?.closest(".card").querySelector("input"), "input panel mounted");
   await until(() => output.value.length > 0, "default output resolved");
   return {
-    window, calls, events, listeners, nativeEvent, query, button, enter, output,
+    window, calls, events, intervals, listeners, nativeEvent, query, button, enter, output,
     inputs: () => query(".drop-zone textarea"),
     sent: (command) => calls.filter(({ name }) => name === command).map(({ args }) => args),
     async startExact() {
@@ -215,6 +227,46 @@ test("temporary progress IPC failure is visible during a run and clears on recov
   interrupted = false;
   next.push(jobEvent("stage", 1, { stage: "WritingOutput" }));
   await until(() => !note.textContent.includes("Reconnecting"), "recovering IPC clears the reconnecting status");
+});
+
+test("length filter exposes separate bounds and blocks invalid input before IPC", async (t) => {
+  const app = await mount(t, { start_job: () => ({ jobId: 1 }) });
+  app.enter(app.inputs(), "/tmp/source.txt");
+  [...app.window.document.querySelectorAll(".flags-grid input")][2].click();
+  const minimum = await until(() => app.query('input[aria-label="Minimum word length"]'), "minimum bound is labeled");
+  const maximum = app.query('input[aria-label="Maximum word length"]');
+  app.enter(minimum, "4");
+  await until(() => minimum.getAttribute("aria-invalid") === "true" && app.button("RUN").disabled, "inverted range is rejected");
+  app.button("RUN").click();
+  assert.equal(app.sent("start_job").length, 0);
+  app.enter(maximum, "10");
+  await until(() => minimum.getAttribute("aria-invalid") === "false" && !app.button("RUN").disabled, "valid range enables Run");
+});
+
+test("polling is immediate at startup and start, fast until the report, and slow when idle", async (t) => {
+  const app = await mount(t, { start_job: () => ({ jobId: 1 }) });
+  const cadence = () => [...app.intervals.values()];
+  const polled = () => app.sent("next_events").length;
+  await until(() => cadence().includes(3_000), "idle polling is installed");
+  assert.deepEqual(cadence(), [3_000]);
+  assert.equal(polled(), 1);
+  await delay(650);
+  assert.equal(polled(), 1, "idle does not poll on the active 300 ms cadence");
+
+  await app.startExact();
+  assert.ok(polled() >= 2, "start immediately flushes events");
+  await until(() => cadence().includes(300), "active polling is installed");
+  assert.deepEqual(cadence(), [300]);
+  const started = polled();
+  await until(() => polled() >= started + 2, "renderer continues polling during the run");
+
+  app.events.push(jobEvent("done", 1));
+  await until(() => app.query(".status-done"), "terminal event processed before its report arrives");
+  assert.ok(app.query(".app-running"));
+  assert.deepEqual(cadence(), [300]);
+  app.events.push(jobEvent("summary", 1, { summary: { job_id: 1, status: "success", output_path: defaultPath } }));
+  await until(() => app.query(".summary-main") && cadence().includes(3_000), "report returns to idle cadence");
+  assert.deepEqual(cadence(), [3_000]);
 });
 
 test("overwrite requires confirmation for the latest destination and retries only that path", async (t) => {
@@ -406,6 +458,71 @@ test("full summary export preserves Auto decisions and report actions expose err
   assert.match(app.query(".summary-main").textContent, /MISSION REPORT/);
 });
 
+test("frequency pagination limits DOM rows, keeps focus, and resets on the next result", async (t) => {
+  let runs = 0;
+  const app = await mount(t, {
+    run_frequency_analysis: () => {
+      const prefix = ++runs === 1 ? "first" : "second";
+      const entries = Array.from({ length: 205 }, (_, index) => ({ token: `${prefix}-${index + 1}`, count: 1 }));
+      return { entries, tokensSeen: entries.length, uniqueTokens: entries.length };
+    },
+  });
+  const panel = app.button("ANALYZE").closest("section");
+  app.enter(panel.querySelector("textarea"), "/tmp/source.txt");
+  app.button("ANALYZE").click();
+  const region = await until(() => panel.querySelector(".freq-table-wrap"), "frequency table rendered");
+  const ranks = () => [...region.querySelectorAll("tbody tr")].map((row) => row.cells[0].textContent);
+  assert.equal(ranks().length, 100);
+  assert.equal(ranks()[0], "1");
+  const nav = panel.querySelector(".table-pagination");
+  const next = app.button("Next page", nav);
+  const previous = app.button("Previous page", nav);
+  assert.equal(previous.getAttribute("aria-disabled"), "true");
+  next.focus();
+  region.scrollTop = 800;
+  next.click();
+  await until(() => ranks()[0] === "101", "second page starts at absolute rank 101");
+  assert.equal(ranks().length, 100);
+  assert.equal(region.scrollTop, 0);
+  assert.equal(app.window.document.activeElement, next);
+  next.click();
+  await until(() => ranks()[0] === "201", "last page starts at absolute rank 201");
+  assert.equal(ranks().length, 5);
+  assert.equal(nav.querySelector('[role="status"]').textContent, "Rows 201–205 of 205");
+  assert.equal(next.getAttribute("aria-disabled"), "true");
+  assert.equal(app.window.document.activeElement, next);
+
+  app.button("ANALYZE").click();
+  await until(() => panel.querySelector("tbody tr")?.textContent.includes("second-1"), "new result opens on first page");
+  assert.equal(panel.querySelector('.table-pagination [role="status"]').textContent, "Rows 1–100 of 205");
+});
+
+test("per-file pagination shows absolute ranks and exports all rows", async (t) => {
+  let exported;
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    "plugin:dialog|save": () => "/tmp/report.json",
+    export_summary_json: ({ req }) => { exported = JSON.parse(req.content); },
+  });
+  const perFile = Array.from({ length: 205 }, (_, index) => ({ path: `/tmp/file-${index + 1}.txt`, file_bytes: 5, tokens_seen: 1, duplicates: 0, unique_new: 1, filtered_by_length: 0 }));
+  await app.startExact();
+  await app.completeExact(1, {
+    per_file: perFile, ordering: "alphabetical", ordering_effective: "bucket_local_alphabetical",
+  });
+  assert.match(app.query(".summary-main").textContent, /Alphabetical within each bucket/);
+  const table = app.query(".summary-per-file-table");
+  assert.equal(table.querySelectorAll("tbody tr").length, 100);
+  app.button("Next page", table.parentElement).click();
+  await until(() => table.querySelector("tbody td").textContent === "101", "file rows continue numbering across pages");
+  assert.match(table.querySelector("tbody tr").textContent, /file-101\.txt/);
+  app.button("EXPORT JSON").click();
+  await until(() => exported, "export sent with paginated view open");
+  assert.equal(exported.summary.ordering, "alphabetical");
+  assert.equal(exported.summary.orderingEffective, "bucket_local_alphabetical");
+  assert.equal(exported.summary.perFile.length, 205);
+  assert.deepEqual(exported.rawSummary.per_file, perFile);
+});
+
 test("install uses its approved handle and restart is blocked during a subsequent job", async (t) => {
   let checks = 0;
   const app = await mount(t, {
@@ -431,6 +548,21 @@ test("install uses its approved handle and restart is blocked during a subsequen
   await app.completeExact(1);
   app.button("RESTART TO APPLY").click();
   await until(() => app.sent("plugin:process|restart").length === 1, "idle restart allowed");
+});
+
+test("manual update fallback reports the current version even when the run report is open", async (t) => {
+  const app = await mount(t, {
+    get_app_info: () => ({ appName: "Dupli", appVersion: "2.9.11", backendVersion: "2.9.11", updateChannel: "stable" }),
+    "plugin:updater|check": () => { throw new Error("native updater disabled in this build"); },
+    start_job: () => ({ jobId: 1 }),
+  });
+  app.window.fetch = async () => ({ ok: true, json: async () => ({ tag_name: "v2.9.11" }) });
+  await app.startExact();
+  await app.completeExact(1);
+
+  app.button("CHECK UPDATES").click();
+  await until(() => app.query("header [role='status']").textContent.includes("latest version"), "update feedback visible above report");
+  assert.ok(app.query(".summary-main"));
 });
 
 test("locale updates HTML semantics and reset clears tools without overwriting a typed destination", async (t) => {

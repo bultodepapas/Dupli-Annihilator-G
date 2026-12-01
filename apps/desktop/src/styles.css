@@ -3,6 +3,7 @@
   --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
   --gutter: clamp(10px, 1vw, 16px);
   --control-bg: #0d1530;
+  --control-border: #5874a3;
   --bg: #0a0f1f;
   --panel: #111a34;
   --panel-2: #162145;
@@ -100,10 +101,11 @@ h4 {
 
 .subtitle {
   margin: 4px 0 0;
-  color: var(--muted);
+  color: #b4c6e6;
 }
 
 .status-chip {
+  background: var(--control-bg);
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 7px 12px;
@@ -182,8 +184,6 @@ h4 {
   color: var(--txt);
   border-color: var(--accent);
 }
-
-
 
 .status-idle {
   color: var(--muted);
@@ -305,8 +305,6 @@ h4 {
   margin-bottom: 0;
 }
 
-
-
 .output-focus-title {
   margin: 8px 0 6px;
   font-size: 1.65rem;
@@ -388,7 +386,7 @@ h4 {
 
 .output-config-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  grid-template-columns: minmax(0, 1fr) fit-content(48%);
   gap: 12px;
   align-items: baseline;
   padding-block: 5px;
@@ -427,8 +425,6 @@ h4 {
   flex-wrap: wrap;
   align-items: center;
 }
-
-
 
 .output-cancel-cta {
   min-width: 140px;
@@ -496,12 +492,7 @@ h4 {
 }
 
 .flags-grid label:hover {
-  border-color: #4a6abf;
-}
-
-.flags-grid input[type="checkbox"] {
-  width: auto;
-  flex-shrink: 0;
+  border-color: var(--accent);
 }
 
 input,
@@ -517,7 +508,7 @@ select {
   width: 100%;
   min-width: 0;
   color: var(--txt);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: 10px;
   background: var(--control-bg);
   padding: 9px 10px;
@@ -527,7 +518,7 @@ select {
 textarea:hover,
 input:hover,
 select:hover {
-  border-color: #4a6abf;
+  border-color: var(--accent);
 }
 
 textarea {
@@ -600,7 +591,7 @@ input[type="checkbox"] {
 
 .separator-preview {
   margin: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: 10px;
   background: var(--control-bg);
   color: var(--txt);
@@ -1064,6 +1055,16 @@ textarea:focus-visible {
   font-size: 0.88rem;
 }
 
+.table-pagination {
+  align-items: center;
+}
+
+.table-pagination [role="status"] {
+  margin: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .summary-per-file-table {
   max-height: 200px;
   overflow-y: auto;
@@ -1129,6 +1130,7 @@ textarea:focus-visible {
 }
 
 .meta-accordion summary {
+  min-height: 24px;
   cursor: pointer;
   font-size: 0.82rem;
   color: var(--muted);
@@ -1261,7 +1263,7 @@ textarea.path-input {
 }
 
 .setop-side-label {
-  font-size: 11px;
+  font-size: 0.8125rem;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -1277,7 +1279,7 @@ textarea.path-input {
 .setop-op-select {
   flex: 1;
   background: var(--control-bg);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   color: var(--txt);
   font-family: inherit;
@@ -1301,7 +1303,7 @@ textarea.path-input {
 /* ── Fuzzy Cluster panel ──────────────────────────────────────────── */
 
 .fuzzy-hint {
-  font-size: 11px;
+  font-size: 0.8125rem;
   color: var(--muted);
   margin: 0 0 8px 0;
   line-height: 1.5;
@@ -1323,7 +1325,7 @@ textarea.path-input {
 .fuzzy-edit-input {
   width: 64px;
   background: var(--control-bg);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   color: var(--txt);
   font-family: var(--mono);
