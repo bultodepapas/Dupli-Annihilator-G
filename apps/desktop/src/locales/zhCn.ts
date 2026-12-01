@@ -32,6 +32,13 @@ export const zhCn: Dictionary = {
   "button.retry": "重试",
   "button.cancel": "取消",
 
+  "inputs.selected": "已选路径（{count}）",
+  "inputs.edit": "编辑路径",
+  "inputs.review": "查看（{count}）",
+  "inputs.remove_path": "移除 {path}",
+  "inputs.remove": "移除",
+  "inputs.clear": "清空列表",
+  "inputs.undo": "撤销",
   "field.inputs": "输入文件（每行一个绝对路径）",
   "field.output": "输出文件路径",
   "field.mode": "模式",

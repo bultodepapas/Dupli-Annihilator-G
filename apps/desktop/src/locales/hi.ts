@@ -32,6 +32,13 @@ export const hi: Dictionary = {
   "button.retry": "पुनः प्रयास",
   "button.cancel": "रद्द करें",
 
+  "inputs.selected": "चुने गए पथ ({count})",
+  "inputs.edit": "पथ संपादित करें",
+  "inputs.review": "सूची देखें ({count})",
+  "inputs.remove_path": "{path} हटाएँ",
+  "inputs.remove": "हटाएँ",
+  "inputs.clear": "सूची खाली करें",
+  "inputs.undo": "पूर्ववत करें",
   "field.inputs": "इनपुट फ़ाइलें (प्रति पंक्ति एक absolute path)",
   "field.output": "आउटपुट फ़ाइल पथ",
   "field.mode": "मोड",

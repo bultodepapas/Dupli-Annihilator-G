@@ -32,6 +32,13 @@ export const es: Dictionary = {
   "button.retry": "REINTENTAR",
   "button.cancel": "CANCELAR",
 
+  "inputs.selected": "Rutas seleccionadas ({count})",
+  "inputs.edit": "Editar rutas",
+  "inputs.review": "Revisar ({count})",
+  "inputs.remove_path": "Quitar {path}",
+  "inputs.remove": "Quitar",
+  "inputs.clear": "Vaciar lista",
+  "inputs.undo": "Deshacer",
   "field.inputs": "Archivos de entrada (una ruta absoluta por línea)",
   "field.output": "Ruta del archivo de salida",
   "field.mode": "Modo",

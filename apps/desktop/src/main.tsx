@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { isSupportedLocale, type I18nKey, type Locale, supportedLocales, t } from "./i18n";
+import { isSupportedLocale, loadLocale, localeNames, type I18nKey, type Locale, supportedLocales, t } from "./i18n";
 import "./styles.css";
 
 type AppInfo = {
@@ -211,7 +211,10 @@ function loadInitialLocale(): Locale {
   return "en";
 }
 
-const INITIAL_LOCALE = loadInitialLocale();
+function applyDocumentLocale(locale: Locale): void {
+  document.documentElement.lang = locale;
+  document.documentElement.dir = locale === "ar" || locale === "ur" ? "rtl" : "ltr";
+}
 
 const EMPTY_PROGRESS: ProgressSnapshot = {
   stage: "-",
@@ -245,8 +248,11 @@ const SEPARATOR_PRESETS: SeparatorPreset[] = [
 ];
 
 const NEXT_EVENTS_REQ = { req: { maxEvents: 64, timeoutMs: 0 } } as const;
-const ACTIVE_POLL_MS = 300;
+const ACTIVE_EVENTS_REQ = { req: { maxEvents: 64, timeoutMs: 500, progressIntervalMs: 300 } } as const;
+const EVENT_RETRY_MS = 300;
 const IDLE_POLL_MS = 3_000;
+
+type EventPollResult = { received: boolean; summaryJobIds: number[] };
 
 // ─── Job state management ─────────────────────────────────────────────────────
 
@@ -266,7 +272,7 @@ type JobAction =
   | { type: "event_progress"; jobId: number; snapshot: Partial<ProgressSnapshot> }
   | { type: "event_stage"; jobId: number; stage: string }
   | { type: "event_finished"; jobId: number; runStatus: "done" | "error" | "canceled"; message: string }
-  | { type: "event_summary"; jobId: number; summary: RunSummary }
+  | { type: "event_summary"; jobId: number; summary: RunSummary; message: string }
   | { type: "summary_wait_expired"; jobId: number }
   | { type: "set_message"; message: string }
   | { type: "reset_summary" }
@@ -277,7 +283,7 @@ const INITIAL_JOB_STATE: JobState = {
   runStatus: "idle",
   jobId: null,
   progress: EMPTY_PROGRESS,
-  message: t(INITIAL_LOCALE, "message.idle"),
+  message: "",
   lastSummary: null,
   awaitingSummary: false,
 };
@@ -324,7 +330,13 @@ function jobReducer(state: JobState, action: JobAction): JobState {
         ? { ...state, runStatus: action.runStatus, message: action.message, awaitingSummary: state.lastSummary === null }
         : state;
     case "event_summary":
-      return { ...state, lastSummary: action.summary, awaitingSummary: false };
+      return {
+        ...state,
+        runStatus: state.runStatus === "running" ? (action.summary.status === "success" ? "done" : action.summary.status) : state.runStatus,
+        message: state.runStatus === "running" ? action.message : state.message,
+        lastSummary: action.summary,
+        awaitingSummary: false,
+      };
     case "summary_wait_expired":
       return { ...state, awaitingSummary: false };
     case "set_message":
@@ -704,10 +716,9 @@ function buildSummaryBadge(summary: RunSummary): { text: string; cls: string } {
   return { text: "SUCCESS", cls: "summary-badge-success" };
 }
 
-function validateForm(form: FormState, tr: (key: I18nKey, params?: Record<string, string | number>) => string): string[] {
+function validateForm(form: FormState, inputCount: number, tr: (key: I18nKey, params?: Record<string, string | number>) => string): string[] {
   const errors: string[] = [];
-  const inputs = parseInputs(form.inputsText);
-  if (inputs.length === 0) {
+  if (inputCount === 0) {
     errors.push(tr("validation.inputs_required"));
   }
   if (form.outputPath.trim().length === 0) {
@@ -930,6 +941,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
 
 type HeaderProps = {
   locale: Locale;
+  localeSelection: Locale;
   updateStatus: UpdateStatus;
   updateMessage: string;
   canCheckForUpdates: boolean;
@@ -943,6 +955,7 @@ type HeaderProps = {
 
 const Header = React.memo(function Header({
   locale,
+  localeSelection,
   updateStatus,
   updateMessage,
   canCheckForUpdates,
@@ -968,12 +981,15 @@ const Header = React.memo(function Header({
         >
           {updateStatus === "checking" ? tr("button.checking_updates") : tr("button.check_updates")}
         </button>
-        <label className="lang-control">
+        <label className="lang-control" aria-busy={localeSelection !== locale}>
           <span>{tr("field.language")}</span>
-          <select value={locale} onChange={(e) => onLocaleChange(e.target.value as Locale)}>
+          <select value={localeSelection} onChange={(event) => {
+            const selection = event.target.value;
+            if (isSupportedLocale(selection)) onLocaleChange(selection);
+          }}>
             {supportedLocales.map((loc) => (
               <option key={loc} value={loc} lang={loc}>
-                {t(loc, "lang.name")}
+                {localeNames[loc]}
               </option>
             ))}
           </select>
@@ -1075,18 +1091,21 @@ const UpdateBanner = React.memo(function UpdateBanner({
 
 const TABLE_PAGE_SIZE = 100;
 
-type PagedTableProps<Row> = {
+type PagedRowsProps<Row> = {
   rows: readonly Row[];
   headingId: string;
+  keepPageOnEdit?: boolean;
   scrollClassName: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   render: (rows: readonly Row[], firstIndex: number) => React.ReactNode;
 };
 
-function PagedTable<Row>({ rows, headingId, scrollClassName, tr, render }: PagedTableProps<Row>) {
-  const [selection, setSelection] = React.useState({ source: rows, page: 0 });
-  const page = selection.source === rows ? selection.page : 0;
-  if (selection.source !== rows) setSelection({ source: rows, page });
+function PagedRows<Row>({ rows, headingId, keepPageOnEdit = false, scrollClassName, tr, render }: PagedRowsProps<Row>) {
+  const source = keepPageOnEdit ? null : rows;
+  const [selection, setSelection] = React.useState({ source, page: 0 });
+  const lastPage = Math.max(0, Math.ceil(rows.length / TABLE_PAGE_SIZE) - 1);
+  const page = source === selection.source ? Math.min(selection.page, lastPage) : 0;
+  if (selection.source !== source || selection.page !== page) setSelection({ source, page });
 
   const regionId = React.useId();
   const scrollingRegion = React.useRef<HTMLDivElement>(null);
@@ -1097,7 +1116,7 @@ function PagedTable<Row>({ rows, headingId, scrollClassName, tr, render }: Paged
 
   React.useLayoutEffect(() => {
     if (scrollingRegion.current) scrollingRegion.current.scrollTop = 0;
-  }, [page, rows]);
+  }, [page, source]);
 
   return (
     <>
@@ -1111,7 +1130,7 @@ function PagedTable<Row>({ rows, headingId, scrollClassName, tr, render }: Paged
             className="secondary"
             aria-controls={regionId}
             aria-disabled={atFirstPage}
-            onClick={() => { if (!atFirstPage) setSelection({ source: rows, page: page - 1 }); }}
+            onClick={() => { if (!atFirstPage) setSelection({ source, page: page - 1 }); }}
           >
             {tr("pagination.previous")}
           </button>
@@ -1123,7 +1142,7 @@ function PagedTable<Row>({ rows, headingId, scrollClassName, tr, render }: Paged
             className="secondary"
             aria-controls={regionId}
             aria-disabled={atLastPage}
-            onClick={() => { if (!atLastPage) setSelection({ source: rows, page: page + 1 }); }}
+            onClick={() => { if (!atLastPage) setSelection({ source, page: page + 1 }); }}
           >
             {tr("pagination.next")}
           </button>
@@ -1332,7 +1351,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
           <section className="card summary-card">
             <h3 id="per-file-results-title">{tr("summary.section.per_file")}</h3>
             {summary.perFile && summary.perFile.length > 0 ? (
-              <PagedTable rows={summary.perFile} headingId="per-file-results-title" scrollClassName="summary-per-file-table" tr={tr} render={(pageRows, start) => (
+              <PagedRows rows={summary.perFile} headingId="per-file-results-title" scrollClassName="summary-per-file-table" tr={tr} render={(pageRows, start) => (
                 <table aria-labelledby="per-file-results-title" style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.85rem" }}>
                   <thead>
                     <tr>
@@ -1396,13 +1415,15 @@ const SummaryScreen = React.memo(function SummaryScreen({
 // ─── InputSection ─────────────────────────────────────────────────────────────
 
 type InputSectionProps = {
-  form: FormState;
+  inputsText: string;
+  paths: readonly string[];
+  outputPath: string;
   runStatus: RunStatus;
   inputsDragActive: boolean;
   dropZoneRef: React.RefObject<HTMLDivElement>;
   inputPathsRef: React.RefObject<HTMLTextAreaElement>;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
-  onFormChange: React.Dispatch<React.SetStateAction<FormState>>;
+  onInputsChange: (value: string) => void;
   onOutputPathChange: (path: string) => void;
   onPickInputFiles: () => void;
   onPickInputFolder: () => void;
@@ -1410,18 +1431,47 @@ type InputSectionProps = {
 };
 
 const InputSection = React.memo(function InputSection({
-  form,
+  inputsText,
+  paths,
+  outputPath,
   runStatus,
   inputsDragActive,
   dropZoneRef,
   inputPathsRef,
   tr,
-  onFormChange,
+  onInputsChange,
   onOutputPathChange,
   onPickInputFiles,
   onPickInputFolder,
   onPickOutputFile,
 }: InputSectionProps) {
+  const [reviewing, setReviewing] = React.useState(false);
+  const [undo, setUndo] = React.useState<{ before: string; after: string } | null>(null);
+  const focusAfterRemoval = React.useRef<number | null>(null);
+  const toggleRef = React.useRef<HTMLButtonElement>(null);
+  const focusEditor = React.useRef(false);
+  if (undo && undo.after !== inputsText) setUndo(null);
+
+  React.useLayoutEffect(() => {
+    if (focusEditor.current) {
+      focusEditor.current = false;
+      inputPathsRef.current?.focus();
+    }
+    const index = focusAfterRemoval.current;
+    if (index === null) return;
+    focusAfterRemoval.current = null;
+    const next = Math.min(index, paths.length - 1);
+    const button = dropZoneRef.current?.querySelector<HTMLButtonElement>(`[data-input-index="${next}"]`);
+    (button ?? toggleRef.current)?.focus();
+  }, [paths, reviewing, dropZoneRef, inputPathsRef]);
+
+  function remove(index?: number) {
+    const next = index === undefined ? "" : paths.filter((_, i) => i !== index).join("\n");
+    setUndo({ before: inputsText, after: next });
+    focusAfterRemoval.current = index ?? 0;
+    onInputsChange(next);
+  }
+
   return (
     <section className="card">
       <h2>{tr("section.inputs")}</h2>
@@ -1434,21 +1484,68 @@ const InputSection = React.memo(function InputSection({
         </button>
       </div>
       <div className="field">
-        <label htmlFor="input-paths">{tr("field.inputs")}</label>
+        <div className="input-list-heading">
+          {reviewing
+            ? <span id="input-list-label">{tr("inputs.selected", { count: formatInt(paths.length) })}</span>
+            : <label htmlFor="input-paths">{tr("field.inputs")}</label>}
+          {(paths.length > 0 || reviewing) && (
+            <button id="input-review-toggle" type="button" ref={toggleRef} className="input-list-action"
+              aria-controls="input-paths-view" aria-expanded={reviewing}
+              onClick={() => {
+                focusEditor.current = reviewing;
+                setReviewing(!reviewing);
+              }}>
+              {reviewing ? tr("inputs.edit") : tr("inputs.review", { count: formatInt(paths.length) })}
+            </button>
+          )}
+        </div>
         <div
+          id="input-paths-view"
           className={`drop-zone ${inputsDragActive ? "drop-zone-active" : ""}`}
           ref={dropZoneRef}
         >
-          <textarea
-            dir="ltr"
-            id="input-paths"
-            ref={inputPathsRef}
-            aria-describedby="input-drop-hint"
-            value={form.inputsText}
-            onChange={(e) => onFormChange((f) => ({ ...f, inputsText: e.target.value }))}
-            rows={8}
-            placeholder={`${EXAMPLE_FOLDER}words.txt\n${EXAMPLE_FOLDER}book.pdf`}
-          />
+          {reviewing ? (
+            paths.length > 0 && (
+              <PagedRows rows={paths} headingId="input-list-label" scrollClassName="input-paths-scroll"
+                keepPageOnEdit tr={tr} render={(pagePaths, first) => (
+                  <ul className="input-paths-list">
+                    {pagePaths.map((path, i) => (
+                      <li key={first + i}>
+                        <bdi dir="ltr">{path}</bdi>
+                        <button type="button" className="input-list-action"
+                          data-input-index={first + i} aria-label={tr("inputs.remove_path", { path })}
+                          onClick={() => remove(first + i)}>{tr("inputs.remove")}</button>
+                      </li>
+                    ))}
+                  </ul>
+                )} />
+            )
+          ) : (
+            <textarea
+              dir="ltr"
+              id="input-paths"
+              ref={inputPathsRef}
+              aria-describedby="input-drop-hint"
+              value={inputsText}
+              onChange={(e) => onInputsChange(e.target.value)}
+              rows={8}
+              placeholder={`${EXAMPLE_FOLDER}words.txt\n${EXAMPLE_FOLDER}book.pdf`}
+            />
+          )}
+          {((reviewing && paths.length > 0) || undo) && (
+            <div className="input-list-actions">
+              {reviewing && paths.length > 0 && (
+                <button type="button" className="input-list-action" onClick={() => remove()}>{tr("inputs.clear")}</button>
+              )}
+              {undo && (
+                <button type="button" className="input-list-action" onClick={() => {
+                  onInputsChange(undo.before);
+                  setUndo(null);
+                  (inputPathsRef.current ?? toggleRef.current)?.focus();
+                }}>{tr("inputs.undo")}</button>
+              )}
+            </div>
+          )}
           <div className="drop-hint" id="input-drop-hint">{tr("hint.drop_files")}</div>
         </div>
       </div>
@@ -1456,7 +1553,7 @@ const InputSection = React.memo(function InputSection({
         <span>{tr("field.output")}</span>
         <input
           dir="ltr"
-          value={form.outputPath}
+          value={outputPath}
           onChange={(e) => onOutputPathChange(e.target.value)}
           placeholder={`${EXAMPLE_FOLDER}result.txt`}
         />
@@ -1983,7 +2080,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
       )}
 
       {result && status === "done" && (
-        <p className="message fuzzy-result-line">
+        <p className="message fuzzy-result-line" role="status">
           {tr("fuzzy.result", {
             clusters: result.clustersFound.toLocaleString(),
             exact: result.exactUnique.toLocaleString(),
@@ -2022,8 +2119,7 @@ type SetOpPanelProps = {
   onRightChange: (v: string) => void;
   onOpChange: (v: SetOpKind) => void;
   onOutputChange: (v: string) => void;
-  onPickLeft: () => void;
-  onPickRight: () => void;
+  onPickFiles: (side: "left" | "right") => void;
   onPickOutput: () => void;
   onRun: () => void;
 };
@@ -2043,8 +2139,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
   onRightChange,
   onOpChange,
   onOutputChange,
-  onPickLeft,
-  onPickRight,
+  onPickFiles,
   onPickOutput,
   onRun,
 }: SetOpPanelProps) {
@@ -2067,7 +2162,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
               placeholder={tr("setop.inputs_placeholder")}
               disabled={busy}
             />
-            <button className="secondary" type="button" onClick={onPickLeft} disabled={busy}>
+            <button className="secondary" type="button" onClick={() => onPickFiles("left")} disabled={busy}>
               {tr("button.add_files")}
             </button>
           </div>
@@ -2085,7 +2180,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
               placeholder={tr("setop.inputs_placeholder")}
               disabled={busy}
             />
-            <button className="secondary" type="button" onClick={onPickRight} disabled={busy}>
+            <button className="secondary" type="button" onClick={() => onPickFiles("right")} disabled={busy}>
               {tr("button.add_files")}
             </button>
           </div>
@@ -2139,7 +2234,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
       )}
 
       {result && status === "done" && (
-        <p className="message setop-result-line">
+        <p className="message setop-result-line" role="status">
           {tr("setop.result", {
             unique: result.uniqueTokens.toLocaleString(),
             seen: result.tokensSeen.toLocaleString(),
@@ -2251,7 +2346,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
           {freqResult.entries.length === 0 ? (
             <p className="summary-empty">{tr("freq.no_results")}</p>
           ) : (
-            <PagedTable rows={freqResult.entries} headingId="frequency-results-title" scrollClassName="freq-table-wrap" tr={tr} render={(pageRows, start) => (
+            <PagedRows rows={freqResult.entries} headingId="frequency-results-title" scrollClassName="freq-table-wrap" tr={tr} render={(pageRows, start) => (
               <table className="freq-table" aria-labelledby="frequency-results-title">
                 <thead>
                   <tr>
@@ -2389,8 +2484,11 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
 
 // ─── App ──────────────────────────────────────────────────────────────────────
 
-function App() {
-  const [locale, setLocale] = React.useState<Locale>(INITIAL_LOCALE);
+function App({ initialLocale }: { initialLocale: Locale }) {
+  const [{ locale, localeSelection }, setLanguage] = React.useState({
+    locale: initialLocale,
+    localeSelection: initialLocale,
+  });
   const tr = React.useCallback(
     (key: I18nKey, params?: Record<string, string | number>) => t(locale, key, params),
     [locale],
@@ -2399,8 +2497,10 @@ function App() {
   // without capturing tr in their closures (which would cause the polling interval to restart
   // every time the user changes the language).
   const localeRef = React.useRef<Locale>(locale);
-  React.useEffect(() => {
+  const localeRequestRef = React.useRef(0);
+  React.useLayoutEffect(() => {
     localeRef.current = locale;
+    applyDocumentLocale(locale);
   }, [locale]);
 
   const [form, setForm] = React.useState<FormState>(DEFAULT_FORM);
@@ -2452,15 +2552,17 @@ function App() {
 
   const [bannerDismissed, setBannerDismissed] = React.useState(false);
 
-  const pollingRef = React.useRef<Promise<void> | null>(null);
+  const pollingRef = React.useRef<Promise<EventPollResult | null> | null>(null);
   const pollingErrorRef = React.useRef(false);
   const startPendingRef = React.useRef(false);
+  const eventsDuringStart = React.useRef<EmittedEvent[]>([]);
   const cancelingJobRef = React.useRef<number | null>(null);
   const workPendingRef = React.useRef(false);
   const auxiliaryRequestRef = React.useRef<AuxiliaryRequest | null>(null);
   const outputPathRevision = React.useRef(0);
   const checkerRevision = React.useRef(0);
   const checkerQueryRevision = React.useRef(0);
+  const toolRevisions = React.useRef({ frequency: 0, fuzzy: 0, set: 0 });
   const updateHandleRef = React.useRef<Update | null>(null);
   const updateCheckingRef = React.useRef(false);
   const updateTransitionRef = React.useRef(false);
@@ -2478,11 +2580,12 @@ function App() {
   const auxiliaryOriginRef = React.useRef<HTMLButtonElement | null>(null);
 
   // Destructure for convenience in derived values and callbacks.
-  const { runStatus, jobId, progress, message, lastSummary, awaitingSummary } = jobState;
+  const { runStatus, jobId, progress, message: jobMessage, lastSummary, awaitingSummary } = jobState;
+  const message = jobMessage || tr("message.idle");
   const activeJobId = runStatus === "running" ? jobId : null;
 
   const parsedInputs = React.useMemo(() => parseInputs(form.inputsText), [form.inputsText]);
-  const validationErrors = React.useMemo(() => validateForm(form, tr), [form, tr]);
+  const validationErrors = React.useMemo(() => validateForm(form, parsedInputs.length, tr), [form, parsedInputs.length, tr]);
   const resolvedSeparator = React.useMemo(
     () => resolveSeparator(form.separator, form.rawSeparator),
     [form.separator, form.rawSeparator],
@@ -2583,6 +2686,10 @@ function App() {
     });
   }, []);
 
+  const changeInputsText = React.useCallback((inputsText: string) => {
+    setForm((previous) => ({ ...previous, inputsText }));
+  }, []);
+
   const changeOutputPath = React.useCallback((outputPath: string) => {
     outputPathRevision.current += 1;
     setForm((prev) => prev.outputPath === outputPath ? prev : { ...prev, outputPath, allowOverwrite: false });
@@ -2650,118 +2757,126 @@ function App() {
     });
   }, []);
 
-  React.useEffect(() => {
-    document.documentElement.lang = locale;
-    document.documentElement.dir = locale === "ar" || locale === "ur" ? "rtl" : "ltr";
-    try {
-      window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
-    } catch {
-      // Ignore unavailable localStorage.
-    }
-  }, [locale]);
-
-  const pollEvents = React.useCallback(() => {
-    if (pollingRef.current || startPendingRef.current) return;
-
-    const dispatchEvent = (ev: EmittedEvent) => {
-      const jobId = ev.payload.job_id;
-      if (typeof jobId !== "number" || !Number.isSafeInteger(jobId) || jobId <= 0) return;
-      switch (ev.topic) {
-        case "job://started": {
-          dispatch({
-            type: "event_job_started",
-            jobId,
-            message: t(localeRef.current, "message.job_started"),
-          });
-          break;
-        }
-        case "job://stage": {
-          dispatch({ type: "event_stage", jobId, stage: String(ev.payload.stage ?? "-") });
-          break;
-        }
-        case "job://progress": {
-          const p = ev.payload;
-          const snapshot: Partial<ProgressSnapshot> = {};
-          if (p.stage != null) snapshot.stage = String(p.stage);
-          if (p.files_done != null) snapshot.filesDone = Number(p.files_done);
-          if (p.files_total != null) snapshot.filesTotal = Number(p.files_total);
-          if (p.stage_items_done != null) snapshot.stageItemsDone = Number(p.stage_items_done);
-          if (p.stage_items_total != null) snapshot.stageItemsTotal = Number(p.stage_items_total);
-          snapshot.progressPpm = typeof p.progress_ppm === "number" ? p.progress_ppm : null;
-          snapshot.currentInputPath =
-            p.current_input_path === null || p.current_input_path === undefined
-              ? null
-              : String(p.current_input_path);
-          if (p.tokens_seen != null) snapshot.tokensSeen = Number(p.tokens_seen);
-          if (p.unique_tokens != null) snapshot.uniqueTokens = Number(p.unique_tokens);
-          if (p.duplicates != null) snapshot.duplicates = Number(p.duplicates);
-          if (p.throughput_tps != null) snapshot.throughputTps = Number(p.throughput_tps);
-          if (p.elapsed_ms != null) snapshot.elapsedMs = Number(p.elapsed_ms);
-          snapshot.etaMs =
-            p.eta_ms === null || p.eta_ms === undefined ? null : Number(p.eta_ms);
-          dispatch({ type: "event_progress", jobId, snapshot });
-          break;
-        }
-        case "job://done": {
-          dispatch({ type: "event_finished", jobId, runStatus: "done", message: t(localeRef.current, "message.done") });
-          break;
-        }
-        case "job://error": {
-          dispatch({
-            type: "event_finished",
-            jobId,
-            runStatus: "error",
-            message: t(localeRef.current, "message.error", {
-              detail: String(ev.payload.message ?? t(localeRef.current, "fallback.unknown_error")),
-            }),
-          });
-          break;
-        }
-        case "job://canceled": {
-          dispatch({ type: "event_finished", jobId, runStatus: "canceled", message: t(localeRef.current, "message.canceled") });
-          break;
-        }
-        case "job://summary": {
-          const raw = ev.payload.summary;
-          if (!raw || typeof raw !== "object") {
-            break;
-          }
-          const parsed = parseRunSummary(raw as Record<string, unknown>);
-          if (!parsed || parsed.jobId !== jobId) {
-            break;
-          }
-          dispatch({
-            type: "event_summary",
-            jobId,
-            summary: parsed,
-          });
-          break;
-        }
-        default:
-          break;
+  const dispatchEvent = React.useCallback((ev: EmittedEvent) => {
+    const jobId = ev.payload.job_id;
+    if (typeof jobId !== "number" || !Number.isSafeInteger(jobId) || jobId <= 0) return;
+    switch (ev.topic) {
+      case "job://started": {
+        dispatch({
+          type: "event_job_started",
+          jobId,
+          message: t(localeRef.current, "message.job_started"),
+        });
+        break;
       }
-    };
+      case "job://stage": {
+        dispatch({ type: "event_stage", jobId, stage: String(ev.payload.stage ?? "-") });
+        break;
+      }
+      case "job://progress": {
+        const p = ev.payload;
+        const snapshot: Partial<ProgressSnapshot> = {};
+        if (p.stage != null) snapshot.stage = String(p.stage);
+        if (p.files_done != null) snapshot.filesDone = Number(p.files_done);
+        if (p.files_total != null) snapshot.filesTotal = Number(p.files_total);
+        if (p.stage_items_done != null) snapshot.stageItemsDone = Number(p.stage_items_done);
+        if (p.stage_items_total != null) snapshot.stageItemsTotal = Number(p.stage_items_total);
+        snapshot.progressPpm = typeof p.progress_ppm === "number" ? p.progress_ppm : null;
+        snapshot.currentInputPath =
+          p.current_input_path === null || p.current_input_path === undefined
+            ? null
+            : String(p.current_input_path);
+        if (p.tokens_seen != null) snapshot.tokensSeen = Number(p.tokens_seen);
+        if (p.unique_tokens != null) snapshot.uniqueTokens = Number(p.unique_tokens);
+        if (p.duplicates != null) snapshot.duplicates = Number(p.duplicates);
+        if (p.throughput_tps != null) snapshot.throughputTps = Number(p.throughput_tps);
+        if (p.elapsed_ms != null) snapshot.elapsedMs = Number(p.elapsed_ms);
+        snapshot.etaMs =
+          p.eta_ms === null || p.eta_ms === undefined ? null : Number(p.eta_ms);
+        dispatch({ type: "event_progress", jobId, snapshot });
+        break;
+      }
+      case "job://done": {
+        dispatch({ type: "event_finished", jobId, runStatus: "done", message: t(localeRef.current, "message.done") });
+        break;
+      }
+      case "job://error": {
+        dispatch({
+          type: "event_finished",
+          jobId,
+          runStatus: "error",
+          message: t(localeRef.current, "message.error", {
+            detail: String(ev.payload.message ?? t(localeRef.current, "fallback.unknown_error")),
+          }),
+        });
+        break;
+      }
+      case "job://canceled": {
+        dispatch({ type: "event_finished", jobId, runStatus: "canceled", message: t(localeRef.current, "message.canceled") });
+        break;
+      }
+      case "job://summary": {
+        const raw = ev.payload.summary;
+        if (!raw || typeof raw !== "object") {
+          break;
+        }
+        const parsed = parseRunSummary(raw as Record<string, unknown>);
+        if (!parsed || parsed.jobId !== jobId) {
+          break;
+        }
+        const locale = localeRef.current;
+        dispatch({
+          type: "event_summary",
+          jobId,
+          summary: parsed,
+          message: parsed.status === "error"
+            ? t(locale, "message.error", { detail: parsed.errorMessage ?? t(locale, "fallback.unknown_error") })
+            : t(locale, parsed.status === "canceled" ? "message.canceled" : "message.done"),
+        });
+        return jobId;
+      }
+      default:
+        break;
+    }
+  }, [dispatch]);
+
+  const pollEvents = React.useCallback((request: typeof NEXT_EVENTS_REQ | typeof ACTIVE_EVENTS_REQ = NEXT_EVENTS_REQ) => {
+    if (startPendingRef.current) return null;
+    if (pollingRef.current) return pollingRef.current;
 
     pollingRef.current = (async () => {
+      let received = false;
+      const summaryJobIds: number[] = [];
       let batch: EmittedEvent[];
       do {
-        batch = await invoke<EmittedEvent[]>("next_events", NEXT_EVENTS_REQ);
+        batch = await invoke<EmittedEvent[]>("next_events", request);
         if (pollingErrorRef.current) {
           pollingErrorRef.current = false;
           setTelemetryFeedback("");
         }
-        batch.forEach(dispatchEvent);
-      } while (batch.length === NEXT_EVENTS_REQ.req.maxEvents && !startPendingRef.current);
+        received ||= batch.length > 0;
+        if (startPendingRef.current) {
+          eventsDuringStart.current.push(...batch);
+          break;
+        }
+        for (const event of batch) {
+          const summaryJobId = dispatchEvent(event);
+          if (summaryJobId !== undefined) summaryJobIds.push(summaryJobId);
+        }
+      } while (request.req.timeoutMs === 0 && batch.length === request.req.maxEvents);
+      return { received, summaryJobIds };
     })().catch((error: unknown) => {
       if (!pollingErrorRef.current) {
         console.error("Unable to receive job events", commandErrorMessage(error));
         pollingErrorRef.current = true;
         setTelemetryFeedback(t(localeRef.current, "message.telemetry_disconnected"));
       }
+      return null;
     }).finally(() => {
       pollingRef.current = null;
     });
-  }, [dispatch]);
+    return pollingRef.current;
+  }, [dispatchEvent]);
 
   React.useEffect(() => {
     if (!isTauri()) return;
@@ -2784,9 +2899,41 @@ function App() {
 
   React.useEffect(() => {
     if (!runtimeReady) return;
-    const timer = window.setInterval(pollEvents, isFocusMode ? ACTIVE_POLL_MS : IDLE_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [isFocusMode, pollEvents, runtimeReady]);
+    if (!isFocusMode || jobId === null) {
+      const timer = window.setInterval(() => pollEvents(), IDLE_POLL_MS);
+      return () => window.clearInterval(timer);
+    }
+
+    let disposed = false;
+    let timer: number | undefined;
+    const hasReport = (result: EventPollResult | null) => result?.summaryJobIds.includes(jobId) === true;
+    const next = () => {
+      if (disposed) return;
+      const started = performance.now();
+      const request = pollEvents(ACTIVE_EVENTS_REQ);
+      void Promise.resolve(request).then((result) => {
+        if (disposed || hasReport(result)) return;
+        // A timed-out native wait has already paused. Guard quick empty replies and IPC errors.
+        const delay = result === null ? EVENT_RETRY_MS
+          : result.received ? 0 : Math.max(0, EVENT_RETRY_MS - (performance.now() - started));
+        timer = window.setTimeout(next, delay);
+      });
+    };
+    const current = pollingRef.current;
+    if (current) {
+      void current.then((result) => {
+        if (disposed || hasReport(result)) return;
+        if (result === null) timer = window.setTimeout(next, EVENT_RETRY_MS);
+        else next();
+      });
+    } else {
+      next();
+    }
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [isFocusMode, jobId, pollEvents, runtimeReady]);
 
   React.useEffect(() => {
     if (!awaitingSummary || jobId === null) return;
@@ -2829,9 +2976,6 @@ function App() {
     };
 
     try {
-      // Finish consuming any prior batch before admitting a new job. Fast jobs can publish their
-      // terminal events before the start response reaches the webview.
-      await pollingRef.current;
       const res = await runWithOverwrite(config.output, form.allowOverwrite, localeRef.current, (allowOverwrite) =>
         invoke<{ jobId: number }>("start_job", { req: { config: { ...config, allowOverwrite } } }),
       );
@@ -2857,10 +3001,14 @@ function App() {
       setReportMessage(failure);
     } finally {
       startPendingRef.current = false;
+      // Fast jobs can publish their final result before the admission response reaches the webview.
+      const buffered = eventsDuringStart.current;
+      eventsDuringStart.current = [];
+      buffered.forEach(dispatchEvent);
       finishWork();
       pollEvents();
     }
-  }, [beginWork, dispatch, finishWork, form, parsedInputs, pollEvents, validationErrors]);
+  }, [beginWork, dispatch, dispatchEvent, finishWork, form, parsedInputs, pollEvents, validationErrors]);
 
   const cancelJob = React.useCallback(async () => {
     if (activeJobId === null || cancelingJobRef.current === activeJobId) return;
@@ -3070,12 +3218,14 @@ function App() {
     setCheckerResult(null);
     setCheckerMessage("");
 
+    toolRevisions.current.frequency += 1;
     setFreqInputs("");
     setFreqTopN(50);
     setFreqStatus("idle");
     setFreqResult(null);
     setFreqMessage("");
 
+    toolRevisions.current.fuzzy += 1;
     setFuzzyInputs("");
     setFuzzyMaxEdit(1);
     setFuzzyOutput("");
@@ -3083,6 +3233,7 @@ function App() {
     setFuzzyResult(null);
     setFuzzyMessage("");
 
+    toolRevisions.current.set += 1;
     setSetopLeft("");
     setSetopRight("");
     setSetopOp("diff");
@@ -3350,29 +3501,48 @@ function App() {
     }
   }, [checkerPath, checkerStatus, checkerWord, loadedCheckerPath]);
 
+  const invalidateFrequency = React.useCallback(() => {
+    toolRevisions.current.frequency += 1;
+    setFreqResult(null);
+    setFreqMessage("");
+    setFreqStatus((status) => status === "analyzing" ? status : "idle");
+  }, []);
+
+  const changeFreqInputs = React.useCallback((inputs: React.SetStateAction<string>) => {
+    invalidateFrequency();
+    setFreqInputs(inputs);
+  }, [invalidateFrequency]);
+
+  const changeFreqTopN = React.useCallback((topN: number) => {
+    invalidateFrequency();
+    setFreqTopN(topN);
+  }, [invalidateFrequency]);
+
   const pickFreqFiles = React.useCallback(async () => {
+    const revision = ++toolRevisions.current.frequency;
     try {
       const selected = await open({
         multiple: true,
         directory: false,
         filters: [{ name: "All supported", extensions: ["txt", "csv", "tsv", "log", "pdf", "epub"] }],
       });
-      if (!selected) return;
+      if (!selected || revision !== toolRevisions.current.frequency) return;
       const paths = Array.isArray(selected) ? selected : [selected];
       if (paths.length === 0) return;
-      setFreqInputs((prev) => {
+      changeFreqInputs((prev) => {
         const existing = prev.trim();
         const joined = paths.join("\n");
         return existing ? `${existing}\n${joined}` : joined;
       });
     } catch (err) {
-      setFreqMessage(commandErrorMessage(err));
+      if (revision === toolRevisions.current.frequency) setFreqMessage(commandErrorMessage(err));
     }
-  }, []);
+  }, [changeFreqInputs]);
 
   const runFrequencyAnalysis = React.useCallback(async () => {
     const inputs = parseInputs(freqInputs);
     if (inputs.length === 0 || !beginWork()) return;
+    const revision = ++toolRevisions.current.frequency;
     setFreqStatus("analyzing");
     setFreqResult(null);
     setFreqMessage("");
@@ -3380,50 +3550,78 @@ function App() {
       const res = await runAuxiliary<FrequencyResponse>("frequency", "run_frequency_analysis", {
         req: { inputs, topN: freqTopN, trim: true, dropEmpty: true },
       });
+      if (revision !== toolRevisions.current.frequency) return;
       setFreqResult(res);
       setFreqStatus("done");
     } catch (err) {
+      if (revision !== toolRevisions.current.frequency) return;
       const canceled = commandErrorHasCategory(err, "canceled");
       setFreqStatus(canceled ? "idle" : "error");
       setFreqMessage(t(localeRef.current, canceled ? "message.canceled" : "freq.error", { detail: commandErrorMessage(err) }));
     } finally {
+      if (revision !== toolRevisions.current.frequency) setFreqStatus("idle");
       finishWork();
     }
   }, [beginWork, finishWork, freqInputs, freqTopN, runAuxiliary]);
 
+  const invalidateFuzzy = React.useCallback(() => {
+    toolRevisions.current.fuzzy += 1;
+    setFuzzyResult(null);
+    setFuzzyMessage("");
+    setFuzzyStatus((status) => status === "running" ? status : "idle");
+  }, []);
+
+  const changeFuzzyInputs = React.useCallback((inputs: React.SetStateAction<string>) => {
+    invalidateFuzzy();
+    setFuzzyInputs(inputs);
+  }, [invalidateFuzzy]);
+
+  const changeFuzzyMaxEdit = React.useCallback((distance: number) => {
+    invalidateFuzzy();
+    setFuzzyMaxEdit(distance);
+  }, [invalidateFuzzy]);
+
+  const changeFuzzyOutput = React.useCallback((output: string) => {
+    invalidateFuzzy();
+    setFuzzyOutput(output);
+  }, [invalidateFuzzy]);
+
   const pickFuzzyFiles = React.useCallback(async () => {
+    const revision = ++toolRevisions.current.fuzzy;
     try {
       const selected = await open({
         multiple: true,
         directory: false,
         filters: [{ name: "All supported", extensions: ["txt", "csv", "tsv", "log", "pdf", "epub"] }],
       });
-      if (!selected) return;
+      if (!selected || revision !== toolRevisions.current.fuzzy) return;
       const paths = Array.isArray(selected) ? selected : [selected];
       if (paths.length === 0) return;
-      setFuzzyInputs((prev) => {
+      changeFuzzyInputs((prev) => {
         const existing = prev.trim();
         const joined = paths.join("\n");
         return existing ? `${existing}\n${joined}` : joined;
       });
     } catch (err) {
-      setFuzzyMessage(commandErrorMessage(err));
+      if (revision === toolRevisions.current.fuzzy) setFuzzyMessage(commandErrorMessage(err));
     }
-  }, []);
+  }, [changeFuzzyInputs]);
 
   const pickFuzzyOutput = React.useCallback(async () => {
+    const revision = ++toolRevisions.current.fuzzy;
     try {
       const selected = await save({ filters: [{ name: "Text", extensions: ["txt", "csv"] }] });
-      if (selected) setFuzzyOutput(selected);
+      if (selected && selected !== fuzzyOutput && revision === toolRevisions.current.fuzzy) changeFuzzyOutput(selected);
     } catch (err) {
-      setFuzzyMessage(commandErrorMessage(err));
+      if (revision === toolRevisions.current.fuzzy) setFuzzyMessage(commandErrorMessage(err));
     }
-  }, []);
+  }, [changeFuzzyOutput, fuzzyOutput]);
 
   const runFuzzyCluster = React.useCallback(async () => {
     const inputs = parseInputs(fuzzyInputs);
     const output = fuzzyOutput.trim();
     if (!inputs.length || !output || !beginWork()) return;
+    const revision = ++toolRevisions.current.fuzzy;
     setFuzzyStatus("running");
     setFuzzyResult(null);
     setFuzzyMessage("");
@@ -3431,6 +3629,7 @@ function App() {
       const res = await runWithOverwrite(output, false, localeRef.current, (allowOverwrite) =>
         runAuxiliary<FuzzyClusterResult>("fuzzy", "run_fuzzy_cluster", { req: { inputs, output, allowOverwrite, maxEditDistance: fuzzyMaxEdit } }),
       );
+      if (revision !== toolRevisions.current.fuzzy) return;
       if (!res) {
         setFuzzyStatus("idle");
         setFuzzyMessage(t(localeRef.current, "message.start_canceled_by_user"));
@@ -3438,58 +3637,82 @@ function App() {
       }
       setFuzzyResult(res);
       setFuzzyStatus("done");
-      setFuzzyMessage(
-        t(localeRef.current, "fuzzy.result", {
-          clusters: res.clustersFound,
-          exact: res.exactUnique,
-          seen: res.tokensSeen,
-          ms: res.elapsedMs,
-        }),
-      );
     } catch (err) {
+      if (revision !== toolRevisions.current.fuzzy) return;
       const canceled = commandErrorHasCategory(err, "canceled");
       setFuzzyStatus(canceled ? "idle" : "error");
       setFuzzyMessage(t(localeRef.current, canceled ? "message.canceled" : "fuzzy.error", { detail: commandErrorMessage(err) }));
     } finally {
+      if (revision !== toolRevisions.current.fuzzy) setFuzzyStatus("idle");
       finishWork();
     }
   }, [beginWork, finishWork, fuzzyInputs, fuzzyOutput, fuzzyMaxEdit, runAuxiliary]);
 
+  const invalidateSetop = React.useCallback(() => {
+    toolRevisions.current.set += 1;
+    setSetopResult(null);
+    setSetopMessage("");
+    setSetopStatus((status) => status === "running" ? status : "idle");
+  }, []);
+
+  const changeSetopLeft = React.useCallback((inputs: React.SetStateAction<string>) => {
+    invalidateSetop();
+    setSetopLeft(inputs);
+  }, [invalidateSetop]);
+
+  const changeSetopRight = React.useCallback((inputs: React.SetStateAction<string>) => {
+    invalidateSetop();
+    setSetopRight(inputs);
+  }, [invalidateSetop]);
+
+  const changeSetopOp = React.useCallback((operation: SetOpKind) => {
+    invalidateSetop();
+    setSetopOp(operation);
+  }, [invalidateSetop]);
+
+  const changeSetopOutput = React.useCallback((output: string) => {
+    invalidateSetop();
+    setSetopOutput(output);
+  }, [invalidateSetop]);
+
   const pickSetopFiles = React.useCallback(async (side: "left" | "right") => {
+    const revision = ++toolRevisions.current.set;
     try {
       const selected = await open({
         multiple: true,
         directory: false,
         filters: [{ name: "All supported", extensions: ["txt", "csv", "tsv", "log", "pdf", "epub"] }],
       });
-      if (!selected) return;
+      if (!selected || revision !== toolRevisions.current.set) return;
       const paths = Array.isArray(selected) ? selected : [selected];
       if (paths.length === 0) return;
-      const setter = side === "left" ? setSetopLeft : setSetopRight;
+      const setter = side === "left" ? changeSetopLeft : changeSetopRight;
       setter((prev) => {
         const existing = prev.trim();
         const joined = paths.join("\n");
         return existing ? `${existing}\n${joined}` : joined;
       });
     } catch (err) {
-      setSetopMessage(commandErrorMessage(err));
+      if (revision === toolRevisions.current.set) setSetopMessage(commandErrorMessage(err));
     }
-  }, []);
+  }, [changeSetopLeft, changeSetopRight]);
 
   const pickSetopOutput = React.useCallback(async () => {
+    const revision = ++toolRevisions.current.set;
     try {
       const selected = await save({ filters: [{ name: "Text", extensions: ["txt", "csv"] }] });
-      if (selected) setSetopOutput(selected);
+      if (selected && selected !== setopOutput && revision === toolRevisions.current.set) changeSetopOutput(selected);
     } catch (err) {
-      setSetopMessage(commandErrorMessage(err));
+      if (revision === toolRevisions.current.set) setSetopMessage(commandErrorMessage(err));
     }
-  }, []);
+  }, [changeSetopOutput, setopOutput]);
 
   const runSetOp = React.useCallback(async () => {
     const left = parseInputs(setopLeft);
     const right = parseInputs(setopRight);
     const output = setopOutput.trim();
     if (!left.length || !output || !beginWork()) return;
+    const revision = ++toolRevisions.current.set;
     setSetopStatus("running");
     setSetopResult(null);
     setSetopMessage("");
@@ -3497,6 +3720,7 @@ function App() {
       const res = await runWithOverwrite(output, false, localeRef.current, (allowOverwrite) =>
         runAuxiliary<SetOpResult>("set", "run_set_op", { req: { left, right, op: setopOp, output, allowOverwrite } }),
       );
+      if (revision !== toolRevisions.current.set) return;
       if (!res) {
         setSetopStatus("idle");
         setSetopMessage(t(localeRef.current, "message.start_canceled_by_user"));
@@ -3504,24 +3728,33 @@ function App() {
       }
       setSetopResult(res);
       setSetopStatus("done");
-      setSetopMessage(
-        t(localeRef.current, "setop.result", {
-          unique: res.uniqueTokens,
-          seen: res.tokensSeen,
-          ms: res.elapsedMs,
-        }),
-      );
     } catch (err) {
+      if (revision !== toolRevisions.current.set) return;
       const canceled = commandErrorHasCategory(err, "canceled");
       setSetopStatus(canceled ? "idle" : "error");
       setSetopMessage(t(localeRef.current, canceled ? "message.canceled" : "setop.error", { detail: commandErrorMessage(err) }));
     } finally {
+      if (revision !== toolRevisions.current.set) setSetopStatus("idle");
       finishWork();
     }
   }, [beginWork, finishWork, runAuxiliary, setopLeft, setopRight, setopOp, setopOutput]);
 
-  const onLocaleChange = React.useCallback((l: Locale) => {
-    setLocale(l);
+  const onLocaleChange = React.useCallback((requested: Locale) => {
+    const request = ++localeRequestRef.current;
+    setLanguage((previous) => ({ ...previous, localeSelection: requested }));
+    void loadLocale(requested).then(() => {
+      if (request !== localeRequestRef.current) return;
+      setLanguage({ locale: requested, localeSelection: requested });
+      try {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, requested);
+      } catch {
+        // The active locale still works without localStorage.
+      }
+    }).catch((error: unknown) => {
+      if (request !== localeRequestRef.current) return;
+      setLanguage((previous) => ({ ...previous, localeSelection: previous.locale }));
+      console.error("Unable to load language", requested, error);
+    });
   }, []);
 
   const onCheckForUpdates = React.useCallback(() => {
@@ -3551,7 +3784,7 @@ function App() {
     previousExactView.current = currentExactView;
     if (currentExactView === "report") summaryTitleRef.current?.focus();
     else if (currentExactView === "running") cancelExactRef.current?.focus();
-    else inputPathsRef.current?.focus();
+    else (inputPathsRef.current ?? document.getElementById("input-review-toggle"))?.focus();
   }, [currentExactView]);
 
   React.useLayoutEffect(() => {
@@ -3582,6 +3815,7 @@ function App() {
     <div className={`app ${isFocusMode ? "app-running" : ""}`}>
       <Header
         locale={locale}
+        localeSelection={localeSelection}
         updateStatus={updateStatus}
         updateMessage={updateMessage}
         canCheckForUpdates={!!appInfo?.appVersion}
@@ -3602,10 +3836,10 @@ function App() {
           updaterInstallReady={updaterInstallReady}
           workUnavailable={workUnavailable}
           tr={tr}
-          onInstall={() => void installAvailableUpdate()}
-          onOpenRelease={() => void openLatestReleasePage()}
+          onInstall={installAvailableUpdate}
+          onOpenRelease={openLatestReleasePage}
           onCheckForUpdates={onCheckForUpdates}
-          onRestart={() => void restartToApplyUpdate()}
+          onRestart={restartToApplyUpdate}
           onDismiss={dismissUpdateBanner}
         />
       ) : null}
@@ -3623,13 +3857,13 @@ function App() {
             canRun={canRun}
             workPending={workPending}
             tr={tr}
-            onOpenOutput={() => void openSummaryOutput()}
-            onOpenFolder={() => void openSummaryFolder()}
-            onCopyReport={() => void copySummaryReport()}
-            onExportJson={() => void exportSummaryJson()}
+            onOpenOutput={openSummaryOutput}
+            onOpenFolder={openSummaryFolder}
+            onCopyReport={copySummaryReport}
+            onExportJson={exportSummaryJson}
             onClose={closeSummaryReport}
             onReset={resetApp}
-            onRunAgain={() => void startJob()}
+            onRunAgain={startJob}
           />
         </main>
       ) : (
@@ -3641,17 +3875,19 @@ function App() {
               aria-disabled={exactFormLocked}
             >
               <InputSection
-                form={form}
+                inputsText={form.inputsText}
+                paths={parsedInputs}
+                outputPath={form.outputPath}
                 runStatus={runStatus}
                 inputsDragActive={inputsDragActive}
                 dropZoneRef={dropZoneRef}
                 inputPathsRef={inputPathsRef}
                 tr={tr}
-                onFormChange={setForm}
+                onInputsChange={changeInputsText}
                 onOutputPathChange={changeOutputPath}
-                onPickInputFiles={() => void pickInputFiles()}
-                onPickInputFolder={() => void pickInputFolder()}
-                onPickOutputFile={() => void pickOutputFile()}
+                onPickInputFiles={pickInputFiles}
+                onPickInputFolder={pickInputFolder}
+                onPickOutputFile={pickOutputFile}
               />
               <ProcessingSection
                 form={form}
@@ -3681,8 +3917,8 @@ function App() {
                 isFocusMode={isFocusMode}
                 tr={tr}
                 onFormChange={setForm}
-                onStartJob={() => void startJob()}
-                onCancelJob={() => void cancelJob()}
+                onStartJob={startJob}
+                onCancelJob={cancelJob}
               />
             </aside>
 
@@ -3700,10 +3936,10 @@ function App() {
                   checkerMessage={checkerMessage}
                   tr={tr}
                   onPathChange={changeCheckerPath}
-                  onPickFile={() => void pickCheckerFile()}
-                  onLoad={() => void loadWordlist()}
+                  onPickFile={pickCheckerFile}
+                  onLoad={loadWordlist}
                   onWordChange={changeCheckerWord}
-                  onCheck={() => void checkWord()}
+                  onCheck={checkWord}
                 />
               </section>
               <section className="card" aria-labelledby="frequency-title">
@@ -3717,10 +3953,10 @@ function App() {
                   freqResult={freqResult}
                   freqMessage={freqMessage}
                   tr={tr}
-                  onInputsChange={setFreqInputs}
-                  onTopNChange={setFreqTopN}
-                  onPickFiles={() => void pickFreqFiles()}
-                  onAnalyze={() => void runFrequencyAnalysis()}
+                  onInputsChange={changeFreqInputs}
+                  onTopNChange={changeFreqTopN}
+                  onPickFiles={pickFreqFiles}
+                  onAnalyze={runFrequencyAnalysis}
                 />
               </section>
               <section className="card" aria-labelledby="fuzzy-title">
@@ -3735,12 +3971,12 @@ function App() {
                   result={fuzzyResult}
                   message={fuzzyMessage}
                   tr={tr}
-                  onInputsChange={setFuzzyInputs}
-                  onMaxEditChange={setFuzzyMaxEdit}
-                  onOutputChange={setFuzzyOutput}
-                  onPickFiles={() => void pickFuzzyFiles()}
-                  onPickOutput={() => void pickFuzzyOutput()}
-                  onRun={() => void runFuzzyCluster()}
+                  onInputsChange={changeFuzzyInputs}
+                  onMaxEditChange={changeFuzzyMaxEdit}
+                  onOutputChange={changeFuzzyOutput}
+                  onPickFiles={pickFuzzyFiles}
+                  onPickOutput={pickFuzzyOutput}
+                  onRun={runFuzzyCluster}
                 />
               </section>
               <section className="card" aria-labelledby="setop-title">
@@ -3756,14 +3992,13 @@ function App() {
                   result={setopResult}
                   message={setopMessage}
                   tr={tr}
-                  onLeftChange={setSetopLeft}
-                  onRightChange={setSetopRight}
-                  onOpChange={setSetopOp}
-                  onOutputChange={setSetopOutput}
-                  onPickLeft={() => void pickSetopFiles("left")}
-                  onPickRight={() => void pickSetopFiles("right")}
-                  onPickOutput={() => void pickSetopOutput()}
-                  onRun={() => void runSetOp()}
+                  onLeftChange={changeSetopLeft}
+                  onRightChange={changeSetopRight}
+                  onOpChange={changeSetopOp}
+                  onOutputChange={changeSetopOutput}
+                  onPickFiles={pickSetopFiles}
+                  onPickOutput={pickSetopOutput}
+                  onRun={runSetOp}
                 />
               </section>
             </div>
@@ -3785,8 +4020,20 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);
+async function renderApp(): Promise<void> {
+  let initialLocale = loadInitialLocale();
+  try {
+    await loadLocale(initialLocale);
+  } catch (error) {
+    console.error("Unable to load saved language", initialLocale, error);
+    initialLocale = "en";
+  }
+  applyDocumentLocale(initialLocale);
+  createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <App initialLocale={initialLocale} />
+    </React.StrictMode>,
+  );
+}
+
+void renderApp();

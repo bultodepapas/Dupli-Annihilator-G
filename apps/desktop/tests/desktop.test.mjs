@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
 
-const assets = new URL("../dist/assets/", import.meta.url);
-const script = readFileSync(new URL(readdirSync(assets).find((name) => name.endsWith(".js")), assets), "utf8");
+const dist = new URL("../dist/", import.meta.url);
+const indexHtml = readFileSync(new URL("index.html", dist), "utf8");
+const entryUrl = new URL(indexHtml.match(/<script type="module"[^>]* src="([^"]+)"/)[1].replace(/^\//, ""), dist);
+const entrySource = readFileSync(entryUrl, "utf8");
+const chunkImportPattern = /\bimport\((["'])(\.\/[^"']+\.js)\1\)/g;
+// JSDOM's eval does not implement ESM imports. Resolve the built chunks with Node's ESM loader.
+const script = entrySource.replace(chunkImportPattern, (_, quote, specifier) => `window.importDesktopChunk(${quote}${specifier}${quote})`);
 const defaultPath = "/tmp/desktop-result.csv";
 const inactive = { isRunning: false, activeJobId: null };
 
@@ -25,7 +30,7 @@ async function until(predicate, description) {
   assert.fail(description);
 }
 
-async function mount(t, commands = {}) {
+async function mount(t, commands = {}, options = {}) {
   const dom = new JSDOM("<!doctype html><html lang='en'><body><div id='root'></div></body></html>", {
     url: "http://localhost",
     runScripts: "outside-only",
@@ -33,6 +38,13 @@ async function mount(t, commands = {}) {
   });
   t.after(() => dom.window.close());
   const { window } = dom;
+  const requestedChunks = [];
+  window.importDesktopChunk = (specifier) => {
+    const url = new URL(specifier, entryUrl);
+    requestedChunks.push(url);
+    return options.importChunk ? options.importChunk(url) : import(url);
+  };
+  if (options.savedLocale) window.localStorage.setItem("dupli.locale", options.savedLocale);
   const calls = [];
   const events = [];
   const intervals = new Map();
@@ -82,6 +94,7 @@ async function mount(t, commands = {}) {
       }
     },
   };
+  options.beforeStart?.(window);
   window.eval(script);
 
   const query = (selector) => window.document.querySelector(selector);
@@ -105,7 +118,7 @@ async function mount(t, commands = {}) {
   const output = await until(() => query(".drop-zone")?.closest(".card").querySelector("input"), "input panel mounted");
   await until(() => output.value.length > 0, "default output resolved");
   return {
-    window, calls, events, intervals, listeners, nativeEvent, query, button, enter, output,
+    window, calls, events, intervals, listeners, nativeEvent, query, button, enter, output, requestedChunks,
     inputs: () => query(".drop-zone textarea"),
     sent: (command) => calls.filter(({ name }) => name === command).map(({ args }) => args),
     async startExact() {
@@ -221,9 +234,15 @@ test("temporary progress IPC failure is visible during a run and clears on recov
     },
   });
   await app.startExact();
+  const emptyAttempts = app.sent("next_events").length;
+  await delay(330);
+  assert.ok(app.sent("next_events").length - emptyAttempts <= 2, "immediate empty replies do not spin");
   interrupted = true;
   const note = app.query("#exact-cancel-status");
   await until(() => note.textContent.includes("Reconnecting"), "running view exposes lost IPC");
+  const failedAttempts = app.sent("next_events").length;
+  await delay(620);
+  assert.ok(app.sent("next_events").length - failedAttempts <= 3, "IPC retries are paced");
   interrupted = false;
   next.push(jobEvent("stage", 1, { stage: "WritingOutput" }));
   await until(() => !note.textContent.includes("Reconnecting"), "recovering IPC clears the reconnecting status");
@@ -243,8 +262,18 @@ test("length filter exposes separate bounds and blocks invalid input before IPC"
   await until(() => minimum.getAttribute("aria-invalid") === "false" && !app.button("RUN").disabled, "valid range enables Run");
 });
 
-test("polling is immediate at startup and start, fast until the report, and slow when idle", async (t) => {
-  const app = await mount(t, { start_job: () => ({ jobId: 1 }) });
+test("polling drains immediately at startup, then keeps one timed wait until the report", async (t) => {
+  const waits = [];
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    next_events: ({ req }) => {
+      if (!req.timeoutMs) return [];
+      assert.equal(req.progressIntervalMs, 300);
+      const wait = deferred();
+      waits.push(wait);
+      return wait.promise;
+    },
+  });
   const cadence = () => [...app.intervals.values()];
   const polled = () => app.sent("next_events").length;
   await until(() => cadence().includes(3_000), "idle polling is installed");
@@ -254,19 +283,59 @@ test("polling is immediate at startup and start, fast until the report, and slow
   assert.equal(polled(), 1, "idle does not poll on the active 300 ms cadence");
 
   await app.startExact();
-  assert.ok(polled() >= 2, "start immediately flushes events");
-  await until(() => cadence().includes(300), "active polling is installed");
-  assert.deepEqual(cadence(), [300]);
-  const started = polled();
-  await until(() => polled() >= started + 2, "renderer continues polling during the run");
+  await until(() => waits.length === 1, "active view uses a timed wait");
+  assert.equal(app.sent("next_events").filter(({ req }) => !req.timeoutMs).length, 2, "start flushes events immediately");
+  assert.deepEqual(cadence(), []);
+  await delay(350);
+  assert.equal(waits.length, 1, "slow native wait does not spawn a second reader");
+  waits[0].resolve([jobEvent("stage", 1, { stage: "Tokenizing" })]);
+  await until(() => app.query(".output-focus-title").textContent.includes("Scanning and deduplicating"), "phase rendered");
+  await until(() => waits.length === 2, "next wait armed");
 
-  app.events.push(jobEvent("done", 1));
+  waits[1].resolve([jobEvent("done", 1)]);
   await until(() => app.query(".status-done"), "terminal event processed before its report arrives");
   assert.ok(app.query(".app-running"));
-  assert.deepEqual(cadence(), [300]);
-  app.events.push(jobEvent("summary", 1, { summary: { job_id: 1, status: "success", output_path: defaultPath } }));
+  assert.deepEqual(cadence(), []);
+  await until(() => waits.length === 3, "terminal result keeps the reader waiting for its report");
+  waits[2].resolve([jobEvent("summary", 1, { summary: { job_id: 1, status: "success", output_path: defaultPath } })]);
   await until(() => app.query(".summary-main") && cadence().includes(3_000), "report returns to idle cadence");
   assert.deepEqual(cadence(), [3_000]);
+  assert.equal(waits.length, 3, "completed report does not start an obsolete timed wait");
+});
+
+test("an obsolete wait cannot delay restart or discard a fast cancellation during admission", async (t) => {
+  const waits = [];
+  const nextJob = deferred();
+  let starts = 0;
+  const app = await mount(t, {
+    start_job: () => ++starts === 1 ? { jobId: 1 } : nextJob.promise,
+    next_events: ({ req }) => {
+      if (!req.timeoutMs) return [];
+      const wait = deferred();
+      waits.push(wait);
+      return wait.promise;
+    },
+  });
+  const schedule = app.window.setTimeout.bind(app.window);
+  app.window.setTimeout = (callback, ms, ...args) => schedule(callback, ms === 5_000 ? 70 : ms, ...args);
+  await app.startExact();
+  await until(() => waits.length === 1, "first timed wait armed");
+  waits[0].resolve([jobEvent("done", 1)]);
+  await until(() => waits.length === 2, "second timed wait pending for old summary");
+  const runAgain = await until(() => {
+    const button = app.button("RUN AGAIN");
+    return button && !button.disabled && button;
+  }, "retry enabled after the old summary deadline");
+  runAgain.click();
+  await until(() => starts === 2, "restart reaches native code while the previous request is still pending");
+  waits[1].resolve([
+    jobEvent("summary", 1, { summary: { job_id: 1, status: "success" } }),
+    jobEvent("summary", 2, { summary: { job_id: 2, status: "canceled" } }),
+  ]);
+  await delay(20);
+  assert.equal(app.query(".summary-main"), null, "events are held while the new job id is pending");
+  nextJob.resolve({ jobId: 2 });
+  await until(() => app.query(".summary-main")?.textContent.includes("Run Canceled"), "the new summary completes the brief canceled run");
 });
 
 test("overwrite requires confirmation for the latest destination and retries only that path", async (t) => {
@@ -601,4 +670,261 @@ test("locale updates HTML semantics and reset clears tools without overwriting a
   assert.equal(app.button("ANALYZE").closest("section").querySelector("textarea").value, "");
   assert.ok(!app.button("ANALYZE").closest("section").textContent.includes("1 unique"));
   assert.ok(app.button("RUN"));
+});
+
+test("production output contains independent local language chunks and English starts without loading them", async (t) => {
+  const specifiers = [...entrySource.matchAll(chunkImportPattern)].map((match) => match[2]);
+  const chunkNames = specifiers.map((value) => value.match(/^\.\/([A-Za-z]+)-/)[1]).sort();
+  assert.deepEqual(chunkNames, ["ar", "bn", "es", "fr", "hi", "pt", "ru", "ur", "zhCn"]);
+  for (const chunk of specifiers) {
+    const dictionaryModule = await import(new URL(chunk, entryUrl));
+    assert.ok(Object.values(dictionaryModule).some((dictionary) => typeof dictionary["lang.name"] === "string"));
+  }
+
+  const app = await mount(t);
+  assert.equal(app.window.document.documentElement.lang, "en");
+  assert.deepEqual(app.requestedChunks, []);
+  assert.equal(app.query("header select").options.length, 10);
+  assert.equal(app.query('option[value="ar"]').textContent, "العربية");
+});
+
+test("a saved RTL language applies to the first rendered controls", async (t) => {
+  let startingWindow;
+  let requestedChunk;
+  let firstToolbar;
+  const chunkReady = deferred();
+  const mounted = mount(t, {}, {
+    savedLocale: "ar",
+    beforeStart: (window) => {
+      startingWindow = window;
+      const root = window.document.getElementById("root");
+      const observer = new window.MutationObserver(() => {
+        const language = root.querySelector(".lang-control");
+        if (!language) return;
+        firstToolbar = {
+          lang: window.document.documentElement.lang,
+          dir: window.document.documentElement.dir,
+          label: language.querySelector("span").textContent,
+        };
+        observer.disconnect();
+      });
+      observer.observe(root, { childList: true, subtree: true });
+    },
+    importChunk: (url) => {
+      requestedChunk = url;
+      return chunkReady.promise.then(() => import(url));
+    },
+  });
+
+  await until(() => requestedChunk, "saved Arabic chunk requested");
+  assert.match(requestedChunk.pathname, /\/ar-.*\.js$/);
+  assert.equal(startingWindow.document.querySelector("header"), null, "workspace waits for the saved dictionary");
+  chunkReady.resolve();
+  const app = await mounted;
+  assert.deepEqual(firstToolbar, { lang: "ar", dir: "rtl", label: "اللغة" });
+  assert.equal(app.query("header select").value, "ar");
+  assert.equal(app.requestedChunks.length, 1);
+});
+
+test("only the newest language selection updates the renderer and saved choice", async (t) => {
+  const arabicReady = deferred();
+  const spanishReady = deferred();
+  const arabicImported = deferred();
+  const app = await mount(t, {}, {
+    importChunk: async (url) => {
+      if (/\/ar-/.test(url.pathname)) {
+        await arabicReady.promise;
+        const chunk = await import(url);
+        arabicImported.resolve();
+        return chunk;
+      }
+      await spanishReady.promise;
+      return import(url);
+    },
+  });
+  const select = app.query("header select");
+  app.enter(select, "ar");
+  app.enter(select, "es");
+  assert.equal(app.window.document.documentElement.lang, "en");
+  assert.equal(select.value, "es");
+
+  spanishReady.resolve();
+  await until(() => app.window.document.documentElement.lang === "es", "latest language appears as soon as its chunk arrives");
+  arabicReady.resolve();
+  await arabicImported.promise;
+  await delay(20);
+  assert.equal(app.window.document.documentElement.lang, "es");
+  assert.equal(app.window.document.documentElement.dir, "ltr");
+  assert.equal(select.value, "es");
+  assert.equal(app.window.localStorage.getItem("dupli.locale"), "es");
+
+  app.enter(select, "ar");
+  await until(() => app.window.document.documentElement.dir === "rtl", "previous chunk remains available for future selection");
+  assert.equal(app.requestedChunks.length, 2);
+});
+
+test("a failed saved-language chunk falls back to English and preserves the preference", async (t) => {
+  const errors = [];
+  const app = await mount(t, {}, {
+    savedLocale: "ur",
+    beforeStart: (window) => { window.console.error = (...args) => errors.push(args); },
+    importChunk: async () => { throw new Error("test unavailable chunk"); },
+  });
+  assert.equal(app.window.document.documentElement.lang, "en");
+  assert.equal(app.window.document.documentElement.dir, "ltr");
+  assert.equal(app.query("header select").value, "en");
+  assert.equal(app.window.localStorage.getItem("dupli.locale"), "ur");
+  assert.equal(errors.length, 1);
+});
+
+test("a missing translated key uses English without changing the active language", async (t) => {
+  const app = await mount(t, {}, {
+    savedLocale: "es",
+    importChunk: async (url) => {
+      const module = await import(url);
+      const es = { ...module.es };
+      delete es["field.language"];
+      return { ...module, es };
+    },
+  });
+  assert.equal(app.window.document.documentElement.lang, "es");
+  assert.equal(app.query("header .lang-control span").textContent, "Language");
+  assert.equal(app.query(".workspace-main h2").textContent, "Entradas");
+});
+
+test("a loaded language interpolates the output path into the native overwrite dialog", async (t) => {
+  const app = await mount(t, {
+    start_job: () => { throw { category: "output_exists", message: "already exists" }; },
+    "plugin:dialog|message": () => "Cancel",
+  }, { savedLocale: "es" });
+
+  app.enter(app.inputs(), "/tmp/source.txt");
+  await until(() => !app.query(".output-card button.primary").disabled, "dedupe ready");
+  app.query(".output-card button.primary").click();
+  const dialog = await until(() => app.sent("plugin:dialog|message")[0], "native confirmation sent");
+  assert.match(dialog.title, /sobrescritura/i);
+  assert.match(dialog.message, /archivo de salida/);
+  assert.ok(dialog.message.includes(defaultPath));
+  assert.ok(!dialog.message.includes("{path}"));
+  assert.equal(app.sent("start_job")[0].req.config.output, defaultPath);
+});
+
+test("input review removes the chosen occurrence, preserves the page and submits the edited selection", async (t) => {
+  const app = await mount(t, { start_job: () => ({ jobId: 1 }) });
+  const paths = Array.from({ length: 102 }, (_, i) => `/tmp/folder ${i}/same.txt`);
+  paths[100] = paths[0];
+  const original = "  " + paths.join("\r\n") + "\n\n";
+  app.enter(app.inputs(), original);
+  const toggle = app.query("#input-review-toggle");
+  toggle.click();
+  await until(() => app.query(".input-paths-list li"), "the review is open");
+  assert.equal(app.query(".input-paths-list").children.length, 100);
+  const region = app.query("#input-paths-view");
+  app.button("Next page", region).click();
+  const duplicate = await until(() => app.query('[data-input-index="100"]'), "second page");
+  assert.equal(duplicate.getAttribute("aria-label"), "Remove " + paths[0]);
+  duplicate.click();
+  await until(() => app.query(".input-paths-list").children.length === 1, "removal keeps the current page");
+  assert.equal(app.query('[data-input-index="100"]').getAttribute("aria-label"), "Remove " + paths[101]);
+  assert.equal(app.window.document.activeElement, app.query('[data-input-index="100"]'));
+  app.query('[data-input-index="100"]').click();
+  await until(() => app.query(".input-paths-list").children.length === 100, "removing the last page clamps the page");
+  assert.equal(app.window.document.activeElement, app.query('[data-input-index="99"]'));
+  app.button("RUN").click();
+  await until(() => app.sent("start_job").length, "the reviewed selection reaches the bridge");
+  assert.deepEqual(Array.from(app.sent("start_job")[0].req.config.inputs), paths.slice(0, 100));
+});
+
+test("clearing and undoing input paths preserves formatting, and new edits invalidate undo", async (t) => {
+  const app = await mount(t);
+  const original = "/tmp/one.txt\n\n  /tmp/two words.txt  \n";
+  app.enter(app.inputs(), original);
+  const toggle = await until(() => app.query("#input-review-toggle"), "review available");
+  toggle.click();
+  (await until(() => app.button("Clear list"), "can clear input selection")).click();
+  await until(() => app.button("RUN").disabled, "empty selection prevents execution");
+  app.button("Edit paths").click();
+  await until(() => app.window.document.activeElement === app.inputs(), "editing focuses the textarea");
+  app.button("Undo").click();
+  await until(() => app.inputs().value === original, "original text restored exactly");
+  app.query("#input-review-toggle").click();
+  (await until(() => app.button("Clear list"), "can clear again")).click();
+  (await until(() => app.button("Edit paths"), "edit empty selection")).click();
+  await until(() => app.inputs(), "editor restored");
+  app.enter(app.inputs(), "/tmp/replacement.txt");
+  await until(() => !app.button("Undo"), "a new edit supersedes the previous removal");
+  assert.equal(app.output.value, defaultPath);
+});
+
+test("editing one auxiliary configuration retires just its result", async (t) => {
+  const app = await mount(t, {
+    run_frequency_analysis: () => ({ entries: [{ token: "alpha", count: 3 }], tokensSeen: 3, uniqueTokens: 1 }),
+    run_fuzzy_cluster: ({ req }) => ({ tokensSeen: 3, exactUnique: 2, clustersFound: 1, elapsedMs: 2, outputPath: req.output }),
+    run_set_op: ({ req }) => ({ tokensSeen: 3, uniqueTokens: 2, elapsedMs: 2, outputPath: req.output }),
+    "plugin:dialog|save": () => "/tmp/fuzzy-picked.csv",
+  });
+  const frequency = app.query("#frequency-title").closest("section");
+  const fuzzy = app.query("#fuzzy-title").closest("section");
+  const set = app.query("#setop-title").closest("section");
+  const output = (panel) => panel.querySelector('input[placeholder="Output file"]');
+
+  app.enter(frequency.querySelector("textarea"), "/tmp/source.txt");
+  app.button("ANALYZE", frequency).click();
+  const frequencyResult = await until(() => frequency.querySelector(".freq-table"), "frequency result shown");
+
+  app.enter(fuzzy.querySelector("textarea"), "/tmp/source.txt");
+  app.enter(output(fuzzy), "/tmp/fuzzy.csv");
+  app.button("RUN FUZZY CLUSTER", fuzzy).click();
+  const fuzzyResult = await until(() => fuzzy.querySelector(".fuzzy-result-line"), "fuzzy result shown");
+
+  app.enter(set.querySelector("#setop-left-inputs"), "/tmp/source.txt");
+  app.enter(output(set), "/tmp/set.csv");
+  app.button("RUN SET OP", set).click();
+  const setResult = await until(() => set.querySelector(".setop-result-line"), "set result shown");
+
+  app.enter(app.inputs(), "/tmp/unrelated-exact-input.txt");
+  await until(() => !app.query(".output-card button.primary").disabled, "the exact form edit has applied");
+  assert.equal(frequency.querySelector(".freq-table"), frequencyResult);
+  assert.equal(fuzzy.querySelector(".fuzzy-result-line"), fuzzyResult);
+  assert.equal(set.querySelector(".setop-result-line"), setResult);
+
+  app.enter(frequency.querySelector("#frequency-top-n"), "15");
+  await until(() => !frequency.querySelector(".freq-table"), "changing Top N retires the frequency result");
+  assert.equal(fuzzy.querySelector(".fuzzy-result-line"), fuzzyResult);
+  assert.equal(set.querySelector(".setop-result-line"), setResult);
+  assert.equal(fuzzy.querySelectorAll("p.message").length, 1, "fuzzy success appears once");
+  assert.equal(set.querySelectorAll("p.message").length, 1, "set success appears once");
+
+  app.button("PICK OUTPUT", fuzzy).click();
+  await until(() => output(fuzzy).value === "/tmp/fuzzy-picked.csv", "new fuzzy destination applied");
+  assert.equal(fuzzy.querySelector(".fuzzy-result-line"), null);
+  assert.equal(set.querySelector(".setop-result-line"), setResult);
+
+  app.enter(set.querySelector("#setop-operation"), "union");
+  await until(() => !set.querySelector(".setop-result-line"), "changing the set operator retires its result");
+});
+
+test("an old picker response cannot change a running tool's newer request", async (t) => {
+  const dialog = deferred();
+  const result = deferred();
+  const app = await mount(t, {
+    "plugin:dialog|save": () => dialog.promise,
+    run_fuzzy_cluster: () => result.promise,
+  });
+  const fuzzy = app.query("#fuzzy-title").closest("section");
+  const output = fuzzy.querySelector('input[placeholder="Output file"]');
+  app.enter(fuzzy.querySelector("textarea"), "/tmp/source.txt");
+  app.enter(output, "/tmp/original.csv");
+  app.button("PICK OUTPUT", fuzzy).click();
+  await until(() => app.sent("plugin:dialog|save").length === 1, "first dialog pending");
+
+  app.enter(output, "/tmp/newer.csv");
+  app.button("RUN FUZZY CLUSTER", fuzzy).click();
+  await until(() => app.sent("run_fuzzy_cluster").length === 1, "newer destination sent to engine");
+  assert.equal(app.sent("run_fuzzy_cluster")[0].req.output, "/tmp/newer.csv");
+
+  dialog.resolve("/tmp/stale.csv");
+  result.resolve({ tokensSeen: 3, exactUnique: 2, clustersFound: 1, elapsedMs: 2, outputPath: "/tmp/newer.csv" });
+  await until(() => fuzzy.querySelector(".fuzzy-result-line"), "newer request completed");
+  assert.equal(output.value, "/tmp/newer.csv");
 });

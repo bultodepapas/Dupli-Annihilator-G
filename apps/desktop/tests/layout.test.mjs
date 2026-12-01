@@ -56,6 +56,15 @@ test("desktop controls remain reachable when the window size or layout direction
       await page.addInitScript(installBridge, locale);
       await page.goto(app.resolvedUrls.local[0]);
       await page.locator(".drop-zone textarea").fill("/tmp/desktop-layout/source.txt");
+      const toggle = page.locator("#input-review-toggle");
+      await toggle.click();
+      const selection = page.locator("#input-paths-view");
+      await selection.locator('[data-input-index="0"]').click();
+      await page.waitForFunction(() => document.querySelector(".output-card button.primary").disabled);
+      await selection.locator(".input-list-actions button").click();
+      await assertFits(page, ".workspace, .input-list-heading, .input-paths-list, .input-list-actions");
+      await toggle.click();
+      assert.equal(await page.locator("#input-paths").inputValue(), "/tmp/desktop-layout/source.txt");
       const check = page.locator(".output-card .checkbox input").first();
       const checkBox = await check.boundingBox();
       assert.ok(checkBox.width <= checkBox.height * 1.25, "checkbox has a compact square hit indicator");

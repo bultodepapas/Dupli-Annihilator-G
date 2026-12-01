@@ -32,6 +32,13 @@ export const bn: Dictionary = {
   "button.retry": "পুনরায় চেষ্টা",
   "button.cancel": "বাতিল করুন",
 
+  "inputs.selected": "নির্বাচিত পাথ ({count})",
+  "inputs.edit": "পাথ সম্পাদনা",
+  "inputs.review": "তালিকা দেখুন ({count})",
+  "inputs.remove_path": "{path} সরান",
+  "inputs.remove": "সরান",
+  "inputs.clear": "তালিকা খালি করুন",
+  "inputs.undo": "ফিরিয়ে আনুন",
   "field.inputs": "ইনপুট ফাইল (প্রতি লাইনে একটি absolute path)",
   "field.output": "আউটপুট ফাইল পাথ",
   "field.mode": "মোড",

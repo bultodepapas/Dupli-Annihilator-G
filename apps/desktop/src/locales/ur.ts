@@ -32,6 +32,13 @@ export const ur: Dictionary = {
   "button.retry": "دوبارہ کوشش",
   "button.cancel": "منسوخ کریں",
 
+  "inputs.selected": "منتخب راستے ({count})",
+  "inputs.edit": "راستوں میں ترمیم",
+  "inputs.review": "فہرست دیکھیں ({count})",
+  "inputs.remove_path": "{path} ہٹائیں",
+  "inputs.remove": "ہٹائیں",
+  "inputs.clear": "فہرست خالی کریں",
+  "inputs.undo": "واپس لائیں",
   "field.inputs": "ان پٹ فائلیں (ہر لائن میں ایک absolute path)",
   "field.output": "آؤٹ پٹ فائل کا راستہ",
   "field.mode": "موڈ",

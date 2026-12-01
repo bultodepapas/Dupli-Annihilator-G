@@ -1,5 +1,5 @@
-use super::{with_app_commands, AppState, BusyGuard};
-use dedupe_backend::CancelCheck;
+use super::{read_events, with_app_commands, AppState, BusyGuard};
+use dedupe_backend::{BackendJobEvent, CancelCheck};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -117,6 +117,68 @@ fn one_timed_poll_leaves_immediate_dashboard_polls_available() {
     assert_eq!(poll(0).unwrap(), json!([]));
     drop(waiting);
     assert_eq!(poll(1).unwrap(), json!([]));
+}
+
+#[test]
+fn dashboard_wait_coalesces_progress_without_losing_phases_jobs_or_terminal_events() {
+    let progress = |job_id, tokens_seen| BackendJobEvent::Progress {
+        job_id,
+        stage: Some("Tokenizing".into()),
+        files_done: 0,
+        files_total: 1,
+        stage_items_done: 0,
+        stage_items_total: 0,
+        current_input_path: None,
+        progress_ppm: None,
+        tokens_seen,
+        unique_tokens: tokens_seen,
+        duplicates: 0,
+        throughput_tps: 1,
+        elapsed_ms: 1,
+        eta_ms: None,
+    };
+    let stage = BackendJobEvent::Stage {
+        job_id: 1,
+        stage: "WritingOutput".into(),
+    };
+    let canceled = BackendJobEvent::Canceled { job_id: 2 };
+    let input = [
+        progress(1, 1),
+        progress(1, 2),
+        stage.clone(),
+        progress(1, 3),
+        progress(1, 4),
+        progress(2, 1),
+        canceled.clone(),
+    ];
+    let timeout = Duration::from_millis(500);
+    let interval = Duration::from_millis(300);
+    let mut events = input.clone().into_iter();
+    let batch = read_events(|_| events.next(), timeout, 64, interval);
+    assert_eq!(
+        batch
+            .into_iter()
+            .map(|event| event.payload)
+            .collect::<Vec<_>>(),
+        [
+            progress(1, 2),
+            stage,
+            progress(1, 4),
+            progress(2, 1),
+            canceled
+        ]
+    );
+    assert!(events.next().is_none());
+
+    let mut events = input.clone().into_iter();
+    let batch = read_events(|_| events.next(), timeout, 64, Duration::ZERO);
+    assert_eq!(
+        batch
+            .into_iter()
+            .map(|event| event.payload)
+            .collect::<Vec<_>>(),
+        input
+    );
 }
 
 #[test]

@@ -32,6 +32,13 @@ export const ru: Dictionary = {
   "button.retry": "ПОВТОРИТЬ",
   "button.cancel": "ОТМЕНИТЬ",
 
+  "inputs.selected": "Выбранные пути ({count})",
+  "inputs.edit": "Изменить пути",
+  "inputs.review": "Проверить ({count})",
+  "inputs.remove_path": "Убрать {path}",
+  "inputs.remove": "Убрать",
+  "inputs.clear": "Очистить список",
+  "inputs.undo": "Отменить",
   "field.inputs": "Входные файлы (один абсолютный путь в строке)",
   "field.output": "Путь к выходному файлу",
   "field.mode": "Режим",

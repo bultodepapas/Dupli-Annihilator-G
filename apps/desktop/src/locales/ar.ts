@@ -32,6 +32,13 @@ export const ar: Dictionary = {
   "button.retry": "اعادة المحاولة",
   "button.cancel": "إلغاء",
 
+  "inputs.selected": "المسارات المحددة ({count})",
+  "inputs.edit": "تعديل المسارات",
+  "inputs.review": "مراجعة ({count})",
+  "inputs.remove_path": "إزالة {path}",
+  "inputs.remove": "إزالة",
+  "inputs.clear": "إفراغ القائمة",
+  "inputs.undo": "تراجع",
   "field.inputs": "ملفات الإدخال (مسار مطلق واحد في كل سطر)",
   "field.output": "مسار ملف المخرجات",
   "field.mode": "الوضع",

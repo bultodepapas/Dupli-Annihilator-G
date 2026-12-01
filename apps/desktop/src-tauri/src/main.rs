@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct AppState {
@@ -107,12 +107,23 @@ impl AppState {
 struct NextEventsRequest {
     max_events: usize,
     timeout_ms: u64,
+    #[serde(default)]
+    progress_interval_ms: u64,
 }
 
 #[derive(Serialize)]
 struct DashboardEvent {
     topic: &'static str,
     payload: BackendJobEvent,
+}
+
+impl From<BackendJobEvent> for DashboardEvent {
+    fn from(payload: BackendJobEvent) -> Self {
+        Self {
+            topic: payload.topic(),
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,38 +207,97 @@ async fn next_events(
 ) -> Result<Vec<DashboardEvent>, String> {
     let max_events = req.max_events.clamp(1, 256);
     let timeout = Duration::from_millis(req.timeout_ms.min(5_000));
-    if timeout.is_zero() {
-        return Ok(read_events(&state.backend, timeout, max_events));
-    }
-    let Some(guard) = BusyGuard::try_acquire(&state.waiting_for_events) else {
+    let progress_interval = Duration::from_millis(req.progress_interval_ms.min(300));
+    let guard = if timeout.is_zero() {
+        None
+    } else {
+        BusyGuard::try_acquire(&state.waiting_for_events)
+    };
+    let Some(guard) = guard else {
         // A waiting reader already owns the blocking slot. A second consumer can
         // still take queued events and receives the same batch shape when empty.
-        return Ok(read_events(&state.backend, Duration::ZERO, max_events));
+        return Ok(read_events(
+            |wait| state.backend.next_event_timeout(wait),
+            Duration::ZERO,
+            max_events,
+            progress_interval,
+        ));
     };
     let backend = Arc::clone(&state.backend);
     run_system_operation(move || {
         let _guard = guard;
-        Ok(read_events(&backend, timeout, max_events))
+        Ok(read_events(
+            |wait| backend.next_event_timeout(wait),
+            timeout,
+            max_events,
+            progress_interval,
+        ))
     })
     .await
 }
 
 fn read_events(
-    backend: &BackendService,
+    mut next: impl FnMut(Duration) -> Option<BackendJobEvent>,
     timeout: Duration,
     max_events: usize,
+    progress_interval: Duration,
 ) -> Vec<DashboardEvent> {
-    let Some(first) = backend.next_event_timeout(timeout) else {
+    let deadline = Instant::now() + timeout;
+    let Some(mut first) = next(timeout) else {
         return Vec::new();
     };
-    std::iter::once(first)
-        .chain(std::iter::from_fn(|| backend.try_next_event()))
-        .take(max_events)
-        .map(|payload| DashboardEvent {
-            topic: payload.topic(),
-            payload,
-        })
-        .collect()
+    if progress_interval.is_zero() {
+        return std::iter::once(first)
+            .chain(std::iter::from_fn(|| next(Duration::ZERO)))
+            .take(max_events)
+            .map(DashboardEvent::from)
+            .collect();
+    }
+
+    let mut second = None;
+    if let Some(job) = progress_job(&first).filter(|_| max_events > 1 && !timeout.is_zero()) {
+        let refresh_at = (Instant::now() + progress_interval).min(deadline);
+        loop {
+            let remaining = refresh_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return vec![first.into()];
+            }
+            let Some(event) = next(remaining) else {
+                return vec![first.into()];
+            };
+            if progress_job(&event) == Some(job) {
+                first = event;
+                continue;
+            }
+            // A phase change or terminal event wakes the reader immediately.
+            second = Some(event);
+            break;
+        }
+    }
+
+    let mut batch = vec![DashboardEvent::from(first)];
+    for event in second
+        .into_iter()
+        .chain(std::iter::from_fn(|| next(Duration::ZERO)))
+        .take(max_events - 1)
+    {
+        if let Some(previous) = batch.last_mut() {
+            if progress_job(&previous.payload).is_some_and(|job| progress_job(&event) == Some(job))
+            {
+                *previous = event.into();
+                continue;
+            }
+        }
+        batch.push(event.into());
+    }
+    batch
+}
+
+fn progress_job(event: &BackendJobEvent) -> Option<u64> {
+    match event {
+        BackendJobEvent::Progress { job_id, .. } => Some(*job_id),
+        _ => None,
+    }
 }
 
 #[tauri::command]

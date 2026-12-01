@@ -42,6 +42,13 @@ export const en = {
   "button.installing_update": "INSTALLING...",
   "button.restart_to_apply": "RESTART TO APPLY",
 
+  "inputs.selected": "Selected paths ({count})",
+  "inputs.edit": "Edit paths",
+  "inputs.review": "Review ({count})",
+  "inputs.remove_path": "Remove {path}",
+  "inputs.remove": "Remove",
+  "inputs.clear": "Clear list",
+  "inputs.undo": "Undo",
   "field.inputs": "Input files (one absolute path per line)",
   "field.output": "Output file path",
   "field.mode": "Mode",
