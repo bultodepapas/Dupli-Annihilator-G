@@ -225,16 +225,16 @@ mod tests {
     #[test]
     fn n_below_2_returns_error() {
         let f = write_temp("hello world\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         assert!(ngram_extract(1, &c, &NoProgress, &NoCancel).is_err());
     }
 
     #[test]
     fn n_above_20_returns_error() {
         let f = write_temp("hello world\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         assert!(ngram_extract(21, &c, &NoProgress, &NoCancel).is_err());
     }
 
@@ -243,13 +243,13 @@ mod tests {
     #[test]
     fn bigrams_from_simple_line() {
         let f = write_temp("a b c\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let stats = ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.tokens_seen, 3);
         assert_eq!(stats.ngrams_seen, 2);
         assert_eq!(stats.unique_ngrams, 2);
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["a b", "b c"]);
     }
@@ -257,12 +257,12 @@ mod tests {
     #[test]
     fn single_token_line_produces_no_bigrams() {
         let f = write_temp("hello\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let stats = ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.ngrams_seen, 0);
         assert_eq!(stats.unique_ngrams, 0);
-        assert!(read_output(out.path()).is_empty());
+        assert!(read_output(&out).is_empty());
     }
 
     // ── trigrams ──────────────────────────────────────────────────────────────
@@ -270,11 +270,11 @@ mod tests {
     #[test]
     fn trigrams_from_four_token_line() {
         let f = write_temp("a b c d\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let stats = ngram_extract(3, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.ngrams_seen, 2);
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["a b c", "b c d"]);
     }
@@ -286,10 +286,10 @@ mod tests {
         // "a b" on line 1, "c d" on line 2.
         // Valid bigrams: "a b" and "c d" — NOT "b c".
         let f = write_temp("a b\nc d\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["a b", "c d"]);
         assert!(!lines.contains(&"b c".to_string()));
@@ -300,12 +300,12 @@ mod tests {
         // Use a 2-char separator token that gets dropped, while the grams we
         // want to preserve are 3-char tokens.
         let f = write_temp("xx ant bee xx cat dog\n");
-        let out = NamedTempFile::new().unwrap();
-        let mut c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let mut c = cfg(vec![f.path().into()], out.to_path_buf());
         c.drop_length_min = Some(2);
         c.drop_length_max = Some(2);
         ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["ant bee", "cat dog"]);
     }
@@ -315,12 +315,12 @@ mod tests {
     #[test]
     fn repeated_ngrams_are_deduplicated() {
         let f = write_temp("a b\na b\na b\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let stats = ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.ngrams_seen, 3); // generated 3 times
         assert_eq!(stats.unique_ngrams, 1); // only one unique
-        assert_eq!(read_output(out.path()), vec!["a b"]);
+        assert_eq!(read_output(&out), vec!["a b"]);
     }
 
     // ── ordering ─────────────────────────────────────────────────────────────
@@ -328,22 +328,22 @@ mod tests {
     #[test]
     fn alphabetical_ordering_applied() {
         let f = write_temp("c d\na b\nb c\n");
-        let out = NamedTempFile::new().unwrap();
-        let mut c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let mut c = cfg(vec![f.path().into()], out.to_path_buf());
         c.ordering = OutputOrdering::Alphabetical;
         ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
-        assert_eq!(read_output(out.path()), vec!["a b", "b c", "c d"]);
+        assert_eq!(read_output(&out), vec!["a b", "b c", "c d"]);
     }
 
     #[test]
     fn preserve_first_seen_ordering() {
         let f = write_temp("c d\na b\nb c\n");
-        let out = NamedTempFile::new().unwrap();
-        let mut c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let mut c = cfg(vec![f.path().into()], out.to_path_buf());
         c.ordering = OutputOrdering::PreserveFirstSeen;
         ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
         // First bigram seen is "c d", then "a b", then "b c".
-        assert_eq!(read_output(out.path()), vec!["c d", "a b", "b c"]);
+        assert_eq!(read_output(&out), vec!["c d", "a b", "b c"]);
     }
 
     // ── edge cases ────────────────────────────────────────────────────────────
@@ -351,23 +351,23 @@ mod tests {
     #[test]
     fn empty_file_produces_empty_output() {
         let f = write_temp("");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let stats = ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.tokens_seen, 0);
         assert_eq!(stats.unique_ngrams, 0);
-        assert!(read_output(out.path()).is_empty());
+        assert!(read_output(&out).is_empty());
     }
 
     #[test]
     fn multiple_files_accumulated() {
         let f1 = write_temp("a b\n");
         let f2 = write_temp("c d\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f1.path().into(), f2.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f1.path().into(), f2.path().into()], out.to_path_buf());
         let stats = ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.unique_ngrams, 2);
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["a b", "c d"]);
     }
@@ -376,11 +376,11 @@ mod tests {
     fn larger_n_produces_correct_grams() {
         // 5-gram from a 6-token line → 2 grams.
         let f = write_temp("a b c d e f\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let stats = ngram_extract(5, &c, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.ngrams_seen, 2);
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["a b c d e", "b c d e f"]);
     }
@@ -389,10 +389,10 @@ mod tests {
     fn comma_separated_tokens_split_correctly() {
         // TokenIter splits on commas — CSV-style input.
         let f = write_temp("hello,world,foo\n");
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         ngram_extract(2, &c, &NoProgress, &NoCancel).unwrap();
-        let mut lines = read_output(out.path());
+        let mut lines = read_output(&out);
         lines.sort();
         assert_eq!(lines, vec!["hello world", "world foo"]);
     }
@@ -412,8 +412,8 @@ mod tests {
             + "\n";
         let content = content.repeat(10);
         let f = write_temp(&content);
-        let out = NamedTempFile::new().unwrap();
-        let c = cfg(vec![f.path().into()], out.path().into());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let c = cfg(vec![f.path().into()], out.to_path_buf());
         let err = ngram_extract(2, &c, &NoProgress, &tok).unwrap_err();
         assert!(crate::cancel::is_canceled_error(&err));
     }

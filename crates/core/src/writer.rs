@@ -13,11 +13,14 @@ struct StagedOutput {
     allow_overwrite: bool,
 }
 
+/// Buffers a complete output beside its destination. Call `finish` to publish it.
+/// Dropping an unfinished writer discards its staged output.
+#[must_use = "call finish to publish the output"]
 pub struct OutputWriter {
     writer: BufWriter<File>,
     sep: Vec<u8>,
     is_first: bool,
-    staged: Option<StagedOutput>,
+    staged: StagedOutput,
 }
 
 impl OutputWriter {
@@ -26,17 +29,21 @@ impl OutputWriter {
     }
 
     pub fn with_capacity(path: &Path, sep: String, capacity: usize) -> std::io::Result<Self> {
-        let file = File::create(path)?;
-        Ok(Self {
-            writer: BufWriter::with_capacity(capacity, file),
-            sep: sep.into_bytes(),
-            is_first: true,
-            staged: None,
-        })
+        let config = Config {
+            output: path.to_path_buf(),
+            output_separator: sep,
+            allow_overwrite: true,
+            ..Config::default()
+        };
+        Self::from_config(&config, capacity).map_err(as_io_error)
     }
 
     /// Stage the complete result on the destination filesystem before publishing it.
     pub fn for_config(config: &Config) -> anyhow::Result<Self> {
+        Self::from_config(config, 64 * 1024)
+    }
+
+    fn from_config(config: &Config, capacity: usize) -> anyhow::Result<Self> {
         config.validate_output_path()?;
         let destination = config.output.clone();
         let parent = output_parent(&destination);
@@ -57,15 +64,15 @@ impl OutputWriter {
             .tempfile_in(directory.path())?
             .into_parts();
         Ok(Self {
-            writer: BufWriter::with_capacity(64 * 1024, file),
+            writer: BufWriter::with_capacity(capacity, file),
             sep: config.output_separator.as_bytes().to_vec(),
             is_first: true,
-            staged: Some(StagedOutput {
+            staged: StagedOutput {
                 path,
                 _directory: directory,
                 destination,
                 allow_overwrite: config.allow_overwrite,
-            }),
+            },
         })
     }
 
@@ -78,16 +85,10 @@ impl OutputWriter {
         self.writer.write_all(token.as_bytes())
     }
 
-    pub fn finish(mut self) -> std::io::Result<()> {
-        if self.staged.is_none() {
-            return self.writer.flush();
-        }
+    pub fn finish(self) -> std::io::Result<()> {
         self.finish_with_cancel(&NoCancel)
             .map(|_| ())
-            .map_err(|err| match err.downcast::<io::Error>() {
-                Ok(err) => err,
-                Err(err) => io::Error::other(err),
-            })
+            .map_err(as_io_error)
     }
 
     /// Flush and publish the staged file, returning its committed byte count.
@@ -97,47 +98,55 @@ impl OutputWriter {
         }
         self.writer.flush()?;
         let bytes = self.writer.get_ref().metadata()?.len();
-        if let Some(staged) = self.staged.take() {
-            let destination = &staged.destination;
-            if let Some(metadata) = output_metadata(destination)? {
-                if !staged.allow_overwrite {
-                    return Err(ConfigError::OutputExists(destination.clone()).into());
-                }
-                if !metadata.is_file() {
-                    return Err(ConfigError::InvalidOutputFile(destination.clone()).into());
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let permissions =
-                        std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o777);
-                    self.writer.get_ref().set_permissions(permissions)?;
-                }
+        let destination = &self.staged.destination;
+        if let Some(metadata) = output_metadata(destination)? {
+            if !self.staged.allow_overwrite {
+                return Err(ConfigError::OutputExists(destination.clone()).into());
             }
-            self.writer.get_ref().sync_all()?;
-            // Keep the staging directory alive until the rename has completed.
-            drop(self.writer);
-            if !cancel.begin_commit() {
-                return Err(Canceled.into());
+            if !metadata.is_file() {
+                return Err(ConfigError::InvalidOutputFile(destination.clone()).into());
             }
-            if staged.allow_overwrite {
-                staged.path.persist(destination).map_err(|err| err.error)
-            } else {
-                staged
-                    .path
-                    .persist_noclobber(destination)
-                    .map_err(|err| err.error)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let permissions =
+                    std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o777);
+                self.writer.get_ref().set_permissions(permissions)?;
             }
-            .map_err(|err| {
-                if !staged.allow_overwrite && err.kind() == io::ErrorKind::AlreadyExists {
-                    anyhow::Error::from(ConfigError::OutputExists(destination.clone()))
-                } else {
-                    anyhow::Error::from(err)
-                        .context(format!("cannot publish output: {}", destination.display()))
-                }
-            })?;
         }
+        self.writer.get_ref().sync_all()?;
+        // Keep the staging directory alive until the rename has completed.
+        drop(self.writer);
+        if !cancel.begin_commit() {
+            return Err(Canceled.into());
+        }
+        if self.staged.allow_overwrite {
+            self.staged
+                .path
+                .persist(destination)
+                .map_err(|err| err.error)
+        } else {
+            self.staged
+                .path
+                .persist_noclobber(destination)
+                .map_err(|err| err.error)
+        }
+        .map_err(|err| {
+            if !self.staged.allow_overwrite && err.kind() == io::ErrorKind::AlreadyExists {
+                anyhow::Error::from(ConfigError::OutputExists(destination.clone()))
+            } else {
+                anyhow::Error::from(err)
+                    .context(format!("cannot publish output: {}", destination.display()))
+            }
+        })?;
         Ok(bytes)
+    }
+}
+
+fn as_io_error(err: anyhow::Error) -> io::Error {
+    match err.downcast::<io::Error>() {
+        Ok(err) => err,
+        Err(err) => io::Error::other(err),
     }
 }
 
@@ -205,6 +214,49 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[test]
+    fn public_writer_constructors_publish_only_on_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("words.txt");
+        fs::write(&path, "original").unwrap();
+        let mut unfinished = OutputWriter::create(&path, ",".into()).unwrap();
+        unfinished.write_token("discarded").unwrap();
+        drop(unfinished);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        let mut replacement = OutputWriter::with_capacity(&path, ",".into(), 1).unwrap();
+        replacement.write_token("a").unwrap();
+        replacement.write_token("b").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        replacement.finish().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a,b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_destination_keeps_its_original_contents() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("result.txt");
+        fs::write(&output, b"original").unwrap();
+        let config = Config {
+            output: output.clone(),
+            ..Config::default()
+        };
+        let mut writer = OutputWriter::for_config(&config).unwrap();
+        writer.write_token("replacement").unwrap();
+        // Simulate an editor that allows readers but denies deletion/rename.
+        let editor = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&output)
+            .unwrap();
+        assert!(writer.finish_with_cancel(&NoCancel).is_err());
+        drop(editor);
+        assert_eq!(fs::read(output).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_publication_preserves_approved_replacement() {
@@ -217,7 +269,7 @@ mod tests {
         };
         let mut writer = OutputWriter::for_config(&config).unwrap();
         writer.write_token("next").unwrap();
-        fs::remove_file(&writer.staged.as_ref().unwrap().path).unwrap();
+        fs::remove_file(&writer.staged.path).unwrap();
         assert!(writer.finish_with_cancel(&NoCancel).is_err());
         assert_eq!(fs::read(output).unwrap(), b"previous");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);

@@ -595,13 +595,13 @@ mod tests {
     #[test]
     fn pipeline_clusters_typos_and_writes_output() {
         let input = write_temp("colour\ncolor\napple\n");
-        let out = NamedTempFile::new().unwrap();
-        let cfg = cfg_with_output(vec![input.path().into()], out.path().to_path_buf());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let cfg = cfg_with_output(vec![input.path().into()], out.to_path_buf());
         let stats = fuzzy_dedup_inputs(&cfg, 1, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.tokens_seen, 3);
         assert_eq!(stats.exact_unique, 3); // all three distinct
         assert_eq!(stats.clusters_found, 2); // "colour"/"color" → 1; "apple" → 1
-        let lines = read_output(out.path());
+        let lines = read_output(&out);
         assert_eq!(lines.len(), 2);
         assert!(lines.contains(&"color".to_string()));
         assert!(lines.contains(&"apple".to_string()));
@@ -611,8 +611,8 @@ mod tests {
     fn pipeline_exact_duplicates_deduped_before_fuzzy() {
         // "apple" appears 3 times; exact dedup reduces to 1 before fuzzy pass.
         let input = write_temp("apple\napple\napple\n");
-        let out = NamedTempFile::new().unwrap();
-        let cfg = cfg_with_output(vec![input.path().into()], out.path().to_path_buf());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let cfg = cfg_with_output(vec![input.path().into()], out.to_path_buf());
         let stats = fuzzy_dedup_inputs(&cfg, 1, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.tokens_seen, 3);
         assert_eq!(stats.exact_unique, 1);
@@ -622,23 +622,23 @@ mod tests {
     #[test]
     fn pipeline_empty_input_writes_empty_output() {
         let input = write_temp("");
-        let out = NamedTempFile::new().unwrap();
-        let cfg = cfg_with_output(vec![input.path().into()], out.path().to_path_buf());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let cfg = cfg_with_output(vec![input.path().into()], out.to_path_buf());
         let stats = fuzzy_dedup_inputs(&cfg, 1, &NoProgress, &NoCancel).unwrap();
         assert_eq!(stats.tokens_seen, 0);
         assert_eq!(stats.exact_unique, 0);
         assert_eq!(stats.clusters_found, 0);
-        assert!(read_output(out.path()).is_empty());
+        assert!(read_output(&out).is_empty());
     }
 
     #[test]
     fn pipeline_alphabetical_ordering() {
         let input = write_temp("banana\nbanana\nbarana\napple\n");
-        let out = NamedTempFile::new().unwrap();
-        let mut cfg = cfg_with_output(vec![input.path().into()], out.path().to_path_buf());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let mut cfg = cfg_with_output(vec![input.path().into()], out.to_path_buf());
         cfg.ordering = OutputOrdering::Alphabetical;
         fuzzy_dedup_inputs(&cfg, 1, &NoProgress, &NoCancel).unwrap();
-        let lines = read_output(out.path());
+        let lines = read_output(&out);
         // "banana"/"barana" → cluster rep "banana"; "apple" alone.
         // Alphabetical: ["apple", "banana"]
         assert_eq!(lines, vec!["apple", "banana"]);
@@ -648,11 +648,11 @@ mod tests {
     fn pipeline_preserve_first_seen_ordering() {
         // Insertion order: "zzz" first, then "apple"/"appl" cluster.
         let input = write_temp("zzz\napple\nappl\n");
-        let out = NamedTempFile::new().unwrap();
-        let mut cfg = cfg_with_output(vec![input.path().into()], out.path().to_path_buf());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let mut cfg = cfg_with_output(vec![input.path().into()], out.to_path_buf());
         cfg.ordering = OutputOrdering::PreserveFirstSeen;
         fuzzy_dedup_inputs(&cfg, 1, &NoProgress, &NoCancel).unwrap();
-        let lines = read_output(out.path());
+        let lines = read_output(&out);
         // "zzz" seen first → comes first; rep for apple cluster is "appl" (lex-min).
         assert_eq!(lines, vec!["zzz", "appl"]);
     }
@@ -660,8 +660,8 @@ mod tests {
     #[test]
     fn pipeline_invalid_max_edit_returns_error() {
         let input = write_temp("hello\n");
-        let out = NamedTempFile::new().unwrap();
-        let cfg = cfg_with_output(vec![input.path().into()], out.path().to_path_buf());
+        let out = NamedTempFile::new().unwrap().into_temp_path();
+        let cfg = cfg_with_output(vec![input.path().into()], out.to_path_buf());
         assert!(fuzzy_dedup_inputs(&cfg, 0, &NoProgress, &NoCancel).is_err());
         assert!(fuzzy_dedup_inputs(&cfg, 11, &NoProgress, &NoCancel).is_err());
     }

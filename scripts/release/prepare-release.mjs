@@ -52,10 +52,10 @@ function run([exe, ...args]) {
   }
 }
 
-if (!allowDirty) {
+if (!allowDirty || doTag) {
   const status = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" }).trim();
   if (status.length > 0) {
-    console.error("Working tree is not clean. Commit/stash changes first, or use --allow-dirty.");
+    console.error(doTag ? "Tagged releases require a clean starting tree so the tested code enters the tag." : "Working tree is dirty. Use --allow-dirty for local preparation.");
     process.exit(1);
   }
 }
@@ -74,12 +74,11 @@ for (const manifest of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"]) {
   run(["cargo", "tree", "--locked", "--depth", "0", "--manifest-path", manifest]);
 }
 if (!skipBuild || !skipTests) run(["npm", "ci", "--prefix", "apps/desktop"]);
+if (!skipBuild) run(["npm", "--prefix", "apps/desktop", "run", "build"]);
 if (!skipTests) {
-  run(["npm", "test", "--prefix", "apps/desktop"]);
+  run(["node", "--test", "apps/desktop/tests/desktop.test.mjs"]);
   run(["cargo", "test", "--workspace", "--locked"]);
   run(["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked"]);
-} else if (!skipBuild) {
-  run(["npm", "--prefix", "apps/desktop", "run", "build"]);
 }
 
 const releaseFiles = [
@@ -102,6 +101,11 @@ if (doCommit) {
 }
 
 if (doTag) {
+  // A hook or concurrent edit must not substitute a different tree between
+  // testing the worktree and tagging the release commit.
+  if (!dryRun && execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" }).trim()) {
+    throw Error("Working tree changed during preparation. Verify the release commit before tagging.");
+  }
   run(["git", "tag", "-a", `v${targetVersion}`, "-m", `Release v${targetVersion}`]);
 }
 

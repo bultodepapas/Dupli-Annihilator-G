@@ -104,6 +104,6 @@ if (readmeNext !== readmeRaw) {
 
 console.log(`${dryRun ? "Dry run completed" : "Version bump completed"}: ${targetVersion}`);
 console.log("Updated files:");
-for (const file of [...jsonFiles, ...tomlFiles, readmePath]) {
+for (const file of [...jsonFiles, ...tomlFiles, "Cargo.lock", "apps/desktop/src-tauri/Cargo.lock", readmePath]) {
   console.log(`- ${file}`);
 }
