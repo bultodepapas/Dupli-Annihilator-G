@@ -68,6 +68,7 @@ fn expand_paths(
     output: Option<&Path>,
     is_canceled: &impl Fn() -> bool,
 ) -> anyhow::Result<Vec<PathBuf>> {
+    check_discovery_canceled(is_canceled)?;
     let output_identity = output.map(FileIdentity::existing).transpose()?.flatten();
     let matches_output = |path: &Path| match &output_identity {
         Some(output) => output.matches(path),
@@ -119,6 +120,7 @@ fn check_discovery_canceled(is_canceled: &impl Fn() -> bool) -> anyhow::Result<(
     Ok(())
 }
 
+pub use dedupe_core::{CancelCheck, CancellationToken};
 pub use dedupe_job_runner::JobEvent as BackendJobEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,14 +502,28 @@ impl BackendService {
         &self,
         path: String,
     ) -> Result<LoadCheckerResponse, CommandError> {
-        let wc =
-            WordChecker::load(std::path::Path::new(&path)).map_err(map_anyhow_to_command_error)?;
+        self.load_wordlist_for_checker_with_control(path, &NoCancel)
+    }
+
+    pub fn load_wordlist_for_checker_with_control<C: CancelCheck>(
+        &self,
+        path: String,
+        cancel: &C,
+    ) -> Result<LoadCheckerResponse, CommandError> {
+        let wc = WordChecker::load_with_control(Path::new(&path), cancel)
+            .map_err(map_anyhow_to_command_error)?;
         let word_count = wc.len();
-        *self.checker.lock().map_err(|_| CommandError {
+        let mut guard = self.checker.lock().map_err(|_| CommandError {
             category: "internal_error".to_string(),
             message: "wordlist checker lock poisoned".to_string(),
             detail: None,
-        })? = Some(wc);
+        })?;
+        if !cancel.begin_commit() {
+            return Err(map_anyhow_to_command_error(Canceled.into()));
+        }
+        let previous = guard.replace(wc);
+        drop(guard);
+        drop(previous);
         Ok(LoadCheckerResponse { word_count })
     }
 
@@ -533,16 +549,23 @@ impl BackendService {
     /// Run a synchronous frequency analysis over the given inputs and return
     /// a ranked token → count table.
     ///
-    /// This call **blocks** the calling thread until all inputs are read —
-    /// the same behaviour as [`Self::load_wordlist_for_checker`].  For very
-    /// large corpora consider keeping the input list small or using a
-    /// background job via [`Self::start_job`] with a future async variant.
+    /// See [`Self::run_frequency_analysis_with_control`] for cancellation.
     pub fn run_frequency_analysis(
         &self,
         req: FrequencyRequest,
     ) -> Result<FrequencyResponse, CommandError> {
-        let inputs = expand_paths(req.inputs.into_iter().map(PathBuf::from), None, &|| false)
-            .map_err(map_anyhow_to_command_error)?;
+        self.run_frequency_analysis_with_control(req, &NoCancel)
+    }
+
+    pub fn run_frequency_analysis_with_control<C: CancelCheck>(
+        &self,
+        req: FrequencyRequest,
+        cancel: &C,
+    ) -> Result<FrequencyResponse, CommandError> {
+        let inputs = expand_paths(req.inputs.into_iter().map(PathBuf::from), None, &|| {
+            cancel.is_canceled()
+        })
+        .map_err(map_anyhow_to_command_error)?;
         if inputs.is_empty() {
             return Err(CommandError {
                 category: "invalid_config".to_string(),
@@ -560,16 +583,21 @@ impl BackendService {
             ..Config::default()
         };
 
-        let result = token_frequency_top_n(&config, req.top_n, &NoProgress, &NoCancel)
+        let result = token_frequency_top_n(&config, req.top_n, &NoProgress, cancel)
             .map_err(map_anyhow_to_command_error)?;
-        let entries = result
-            .entries
-            .into_iter()
-            .map(|(token, count)| FrequencyEntry {
+        let mut entries = Vec::with_capacity(result.entries.len());
+        for (index, (token, count)) in result.entries.into_iter().enumerate() {
+            if index % 1024 == 0 && cancel.is_canceled() {
+                return Err(map_anyhow_to_command_error(Canceled.into()));
+            }
+            entries.push(FrequencyEntry {
                 token: token.into(),
                 count,
-            })
-            .collect();
+            });
+        }
+        if !cancel.begin_commit() {
+            return Err(map_anyhow_to_command_error(Canceled.into()));
+        }
 
         Ok(FrequencyResponse {
             entries,
@@ -581,11 +609,19 @@ impl BackendService {
     }
 
     pub fn run_set_op(&self, req: SetOpRequest) -> Result<SetOpResponse, CommandError> {
+        self.run_set_op_with_control(req, &NoCancel)
+    }
+
+    pub fn run_set_op_with_control<C: CancelCheck>(
+        &self,
+        req: SetOpRequest,
+        cancel: &C,
+    ) -> Result<SetOpResponse, CommandError> {
         let output_path = PathBuf::from(req.output);
         let left = expand_paths(
             req.left.into_iter().map(PathBuf::from),
             Some(&output_path),
-            &|| false,
+            &|| cancel.is_canceled(),
         )
         .map_err(map_anyhow_to_command_error)?;
         if left.is_empty() {
@@ -599,7 +635,7 @@ impl BackendService {
         let right = expand_paths(
             req.right.into_iter().map(PathBuf::from),
             Some(&output_path),
-            &|| false,
+            &|| cancel.is_canceled(),
         )
         .map_err(map_anyhow_to_command_error)?;
 
@@ -631,7 +667,7 @@ impl BackendService {
             ApiSetOp::Union => SetOp::Union,
         };
 
-        let stats = set_op(&right, op, &config, &NoProgress, &NoCancel)
+        let stats = set_op(&right, op, &config, &NoProgress, cancel)
             .map_err(map_anyhow_to_command_error)?;
 
         Ok(SetOpResponse {
@@ -650,11 +686,19 @@ impl BackendService {
         &self,
         req: FuzzyClusterRequest,
     ) -> Result<FuzzyClusterResponse, CommandError> {
+        self.run_fuzzy_cluster_with_control(req, &NoCancel)
+    }
+
+    pub fn run_fuzzy_cluster_with_control<C: CancelCheck>(
+        &self,
+        req: FuzzyClusterRequest,
+        cancel: &C,
+    ) -> Result<FuzzyClusterResponse, CommandError> {
         let output_path = PathBuf::from(req.output);
         let inputs = expand_paths(
             req.inputs.into_iter().map(PathBuf::from),
             Some(&output_path),
-            &|| false,
+            &|| cancel.is_canceled(),
         )
         .map_err(map_anyhow_to_command_error)?;
         if inputs.is_empty() {
@@ -687,7 +731,7 @@ impl BackendService {
             .validate_output_path()
             .map_err(map_anyhow_to_command_error)?;
 
-        let stats = fuzzy_dedup_inputs(&config, req.max_edit_distance, &NoProgress, &NoCancel)
+        let stats = fuzzy_dedup_inputs(&config, req.max_edit_distance, &NoProgress, cancel)
             .map_err(map_anyhow_to_command_error)?;
 
         Ok(FuzzyClusterResponse {

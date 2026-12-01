@@ -4,11 +4,11 @@
 
 **38 findings** (10 high, 21 medium, 7 low) and **five optimization opportunities**. Each source citation links to the audited commit.
 
-[Release decision](#release-decision) · [High priority](#high-priority-findings) · [Runtime and desktop](#correctness-capacity-and-operation) · [Release and CI](#release-engineering-and-coverage-gaps) · [Smaller defects](#smaller-defects-and-compatibility-gaps) · [Optimizations](#optimization-choices) · [Dependencies](#dependency-inventory) · [Verification](#verification-record) · [Fix order](#fix-order-and-release-acceptance)
+[Implementation and verification](#implementation-and-verification) · [Baseline release decision](#release-decision) · [High priority](#high-priority-findings) · [Runtime and desktop](#correctness-capacity-and-operation) · [Release and CI](#release-engineering-and-coverage-gaps) · [Smaller defects](#smaller-defects-and-compatibility-gaps) · [Optimizations](#optimization-choices) · [Dependencies](#dependency-inventory) · [Verification](#verification-record) · [Fix order](#fix-order-and-release-acceptance)
 
 ## Release decision
 
-**Hold the next signed release until output publication, rich-input failure handling, effective Disk validation, exposed parser dependencies and the updater artifact contract are addressed.** A passing workspace suite currently coexists with silent changes to exact output, a successful job that processed zero readable sources, and auxiliary tools that process book containers as plain text. The data-protection fixes should land together because each writer can affect the same user files.
+**Baseline decision at `400d862`. Hold the next signed release until output publication, rich-input failure handling, effective Disk validation, exposed parser dependencies and the updater artifact contract are addressed.** A passing workspace suite currently coexists with silent changes to exact output, a successful job that processed zero readable sources, and auxiliary tools that process book containers as plain text. The data-protection fixes should land together because each writer can affect the same user files.
 
 | Priority | Meaning for this repository | First engineering decision |
 | --- | --- | --- |

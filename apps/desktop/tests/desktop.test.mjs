@@ -59,6 +59,7 @@ async function mount(t, commands = {}) {
       switch (name) {
         case "get_app_info": return null;
         case "get_runtime_state": return inactive;
+        case "prepare_auxiliary_operation": return undefined;
         case "next_events": return events.splice(0, args.req.maxEvents);
         case "default_output_path": return defaultPath;
         case "plugin:event|listen":
@@ -159,12 +160,12 @@ test("a slow start admits one run, and stale events cannot end its successor", a
 });
 
 test("overwrite requires confirmation for the latest destination and retries only that path", async (t) => {
-  const outcomes = [false, true, true];
+  const outcomes = ["Cancel", "Ok", "Ok"];
   const selections = ["/tmp/picked.csv"];
   const conflict = { category: "output_exists", message: "output already exists", detail: null };
   const app = await mount(t, {
     "plugin:dialog|save": () => selections.shift(),
-    "plugin:dialog|confirm": () => outcomes.shift(),
+    "plugin:dialog|message": () => outcomes.shift(),
     run_fuzzy_cluster: ({ req }) => {
       if (!req.allowOverwrite) throw conflict;
       return { tokensSeen: 2, exactUnique: 2, clustersFound: 1, elapsedMs: 2, outputPath: req.output };
@@ -204,10 +205,10 @@ test("overwrite requires confirmation for the latest destination and retries onl
     ["/tmp/set.csv", false], ["/tmp/set.csv", true],
   ]);
 
-  outcomes.push(true);
+  outcomes.push("Ok");
   await app.startExact();
   assert.deepEqual(app.sent("start_job").map(({ req }) => req.config.allowOverwrite), [false, true]);
-  assert.deepEqual(app.sent("plugin:dialog|confirm").map(({ message }) =>
+  assert.deepEqual(app.sent("plugin:dialog|message").map(({ message }) =>
     message.split("\n")[1]), ["/tmp/typed.csv", "/tmp/picked.csv", "/tmp/set.csv", defaultPath]);
 });
 
@@ -233,6 +234,40 @@ test("left and right set selectors preserve multiple picks when edited", async (
   const { req } = app.sent("run_set_op")[0];
   assert.deepEqual(Array.from(req.left), ["/tmp/left edited.txt", "/tmp/left B.txt"]);
   assert.deepEqual(Array.from(req.right), ["/tmp/right A.txt", "/tmp/right edited.txt"]);
+});
+
+test("Cancel before a tool registers reaches its token before processing begins", async (t) => {
+  const registration = deferred();
+  const canceled = new Set();
+  let registrations = 0;
+  const app = await mount(t, {
+    prepare_auxiliary_operation: () => ++registrations === 1 ? registration.promise : undefined,
+    cancel_auxiliary_operation: ({ operationId }) => {
+      canceled.add(operationId);
+      return { acknowledged: true };
+    },
+    run_frequency_analysis: ({ operationId }) => {
+      if (canceled.has(operationId)) throw { category: "canceled", message: "Operation canceled" };
+      return { entries: [{ token: "alpha", count: 3 }], tokensSeen: 3, uniqueTokens: 1 };
+    },
+  });
+  const panel = app.button("ANALYZE").closest("section");
+  app.enter(panel.querySelector("textarea"), "/tmp/source.txt");
+  app.button("ANALYZE").click();
+  (await until(() => app.button("CANCEL", panel), "tool can be canceled during registration")).click();
+  assert.equal(app.sent("cancel_auxiliary_operation").length, 0);
+  assert.equal(app.sent("run_frequency_analysis").length, 0);
+
+  registration.resolve();
+  await until(() => panel.textContent.includes("Canceled"), "tool reports cancellation");
+  const first = app.sent("prepare_auxiliary_operation")[0].operationId;
+  assert.equal(app.sent("cancel_auxiliary_operation")[0].operationId, first);
+  assert.equal(app.sent("run_frequency_analysis")[0].operationId, first);
+  assert.equal(app.button("CANCEL", panel), undefined);
+
+  app.button("ANALYZE").click();
+  await until(() => panel.textContent.includes("1 unique"), "a later operation completes normally");
+  assert.notEqual(app.sent("run_frequency_analysis")[1].operationId, first);
 });
 
 test("checker edits invalidate the loaded list and do not accept obsolete load results", async (t) => {
@@ -292,30 +327,19 @@ test("full summary export preserves Auto decisions and report actions expose err
     "plugin:dialog|save": () => "/tmp/report.json",
     export_summary_json: ({ req }) => { exportResult = JSON.parse(req.content); },
   });
-  const diagnostics = {
-    mode: "auto",
-    mode_effective: "disk",
-    auto_available_memory_bytes: 800,
-    auto_total_memory_bytes: 1600,
-    auto_usable_memory_bytes: 500,
-    auto_safety_margin_bytes: 300,
-    auto_estimated_ram_bytes: 700,
-    auto_sample_tokens: 120,
-    auto_sample_unique_ratio: 0.7,
-    auto_sample_duplicate_ratio: 0.3,
-    auto_decision_reason: "estimated_ram_exceeds_budget",
-  };
+  // Captured with --mode auto --benchmark-json using a small, disposable text file.
+  const rawSummary = JSON.parse(readFileSync(new URL("fixtures/auto-summary.json", import.meta.url), "utf8"));
   await app.startExact();
-  await app.completeExact(1, diagnostics);
+  await app.completeExact(rawSummary.job_id, rawSummary);
   app.button("OPEN OUTPUT").click();
   await until(() => app.query(".summary-action-message")?.textContent.includes("The output is unavailable."), "report open error rendered");
   app.button("EXPORT JSON").click();
   await until(() => exportResult, "report forwarded to JSON writer");
-  assert.equal(exportResult.summary.jobId, 1);
-  assert.equal(exportResult.summary.outputPath, defaultPath);
-  assert.equal(exportResult.summary.modeEffective, "disk");
+  assert.equal(exportResult.summary.jobId, rawSummary.job_id);
+  assert.equal(exportResult.summary.outputPath, rawSummary.output_path);
+  assert.equal(exportResult.summary.modeEffective, rawSummary.mode_effective);
   assert.equal(exportResult.rawSummarySchemaVersion, 1);
-  assert.deepEqual(exportResult.rawSummary, { job_id: 1, status: "success", output_path: defaultPath, ...diagnostics });
+  assert.deepEqual(exportResult.rawSummary, rawSummary);
   assert.match(app.query(".summary-main").textContent, /MISSION REPORT/);
 });
 

@@ -28,6 +28,7 @@ This folder contains the desktop application for `Dupli-Annihilator-G`.
 - Runtime:
   - status chips (`IDLE`, `RUNNING`, `DONE`, `ERROR`, `CANCELED`)
   - action states (`RUN`, `RUN AGAIN`, `RETRY`, `CANCEL`)
+  - cancel an active wordlist load, frequency analysis, set operation, or fuzzy cluster before it publishes results
   - progress and metrics (files, tokens, unique, duplicates, throughput, elapsed, ETA)
   - terminal `MISSION REPORT` screen with:
     - key results (`unique`, `duplicates`, `reduction`, output details)
@@ -66,6 +67,8 @@ Implementation notes:
 - `get_runtime_state`
 - `path_exists`
 - `next_events` (batched polling)
+- `prepare_auxiliary_operation` and `cancel_auxiliary_operation` (cancellation by operation ID)
+- `load_wordlist_for_checker`, `run_frequency_analysis`, `run_set_op`, and `run_fuzzy_cluster` accept the optional operation ID
 
 ## Run in development (Windows)
 

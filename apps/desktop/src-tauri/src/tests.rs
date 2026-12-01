@@ -1,4 +1,5 @@
 use super::{with_app_commands, AppState};
+use dedupe_backend::CancelCheck;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -153,5 +154,87 @@ fn processing_lane_runs_off_the_caller_and_rejects_overlapping_work() {
         active.await.unwrap().unwrap();
 
         state.run_background(|_| Ok(())).await.unwrap();
+    });
+}
+
+#[test]
+fn ipc_cancellation_before_start_preserves_output_and_leaves_the_next_attempt_alone() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("input.txt");
+    let output = fixture.0.join("output.txt");
+    fs::write(&input, "alpha\nalpha\nbeta\n").unwrap();
+    fs::write(&output, "previous results").unwrap();
+
+    let app = with_app_commands(mock_builder())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let cancellation = |id: &str| {
+        invoke(
+            &webview,
+            "cancel_auxiliary_operation",
+            json!({"operationId": id}),
+        )
+        .unwrap()["acknowledged"]
+            .as_bool()
+            .unwrap()
+    };
+    let prepare = |id: &str| {
+        invoke(
+            &webview,
+            "prepare_auxiliary_operation",
+            json!({"operationId": id}),
+        )
+        .unwrap();
+    };
+    let run = |id: &str| {
+        invoke(
+            &webview,
+            "run_fuzzy_cluster",
+            json!({
+                "operationId": id,
+                "req": { "inputs": [input], "output": output, "allowOverwrite": true }
+            }),
+        )
+    };
+
+    prepare("first");
+    assert!(cancellation("first"));
+    assert_eq!(run("first").unwrap_err()["category"], "canceled");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "previous results");
+
+    prepare("next");
+    assert!(!cancellation("first"));
+    assert_eq!(run("next").unwrap()["clustersFound"], 2);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "alpha\nbeta");
+    assert!(!cancellation("next"));
+}
+
+#[test]
+fn cancellation_is_declined_after_a_tool_enters_publication() {
+    let state = Arc::new(AppState::default());
+    state.auxiliary.prepare("publishing".into()).unwrap();
+    let (entered, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+
+    tauri::async_runtime::block_on(async {
+        let worker = Arc::clone(&state);
+        let active = tauri::async_runtime::spawn(async move {
+            worker
+                .run_auxiliary(Some("publishing".into()), move |_, cancel| {
+                    assert!(cancel.begin_commit());
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(!cancel.is_canceled());
+                    Ok(())
+                })
+                .await
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!state.auxiliary.cancel("publishing").unwrap());
+        release.send(()).unwrap();
+        active.await.unwrap().unwrap();
     });
 }

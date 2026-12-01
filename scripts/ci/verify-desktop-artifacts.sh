@@ -15,4 +15,5 @@ case "$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')" in
   aarch64) arch=aarch64 ;;
   *) echo "Unsupported build host" >&2; exit 2 ;;
 esac
-node "$(dirname "$0")/../release/updater-assets.mjs" stage "$2" "$3" "$os-$arch"
+version="$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')"
+node "$(dirname "$0")/../release/updater-assets.mjs" stage "$2" "$3" "$os-$arch" "$version"

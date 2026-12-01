@@ -38,9 +38,16 @@ if (windowsCertificateThumbprint.length > 0) {
 
 if (enableUpdater) {
   parsed.bundle.createUpdaterArtifacts = true;
+  // DMG is a first-install package. Tauri signs an updater archive only when
+  // the application bundle is itself a selected target, including on older tags.
+  const targets = parsed.bundle.targets;
+  if (Array.isArray(targets) && targets.includes("dmg") && !targets.includes("app")) {
+    targets.push("app");
+  }
   parsed.plugins = parsed.plugins ?? {};
   parsed.plugins.updater = {
     active: true,
+    requireSignedVersion: true,
     endpoints: [endpoint],
     pubkey: updaterPubkey,
     windows: {

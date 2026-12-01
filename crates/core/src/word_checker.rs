@@ -3,7 +3,10 @@ use anyhow::Context;
 use hashbrown::HashSet;
 use std::path::Path;
 
-use crate::{cancel::NoCancel, text_line_reader::scan_tokens};
+use crate::{
+    cancel::{ensure_not_canceled, CancelCheck, NoCancel},
+    text_line_reader::scan_tokens,
+};
 
 pub struct WordChecker {
     words: HashSet<Box<str>, RandomState>,
@@ -11,13 +14,19 @@ pub struct WordChecker {
 
 impl WordChecker {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Self::load_with_control(path, &NoCancel)
+    }
+
+    pub fn load_with_control(path: &Path, cancel: &impl CancelCheck) -> anyhow::Result<Self> {
+        ensure_not_canceled(cancel)?;
         let file = std::fs::File::open(path)
             .with_context(|| format!("cannot open wordlist: {}", path.display()))?;
         let mut words: HashSet<Box<str>, RandomState> = HashSet::with_hasher(RandomState::new());
-        scan_tokens(file, &NoCancel, |token| {
+        scan_tokens(file, cancel, |token| {
             words.get_or_insert_with(token, |token| token.into());
             Ok(())
         })?;
+        ensure_not_canceled(cancel)?;
         Ok(Self { words })
     }
 

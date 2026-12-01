@@ -31,7 +31,7 @@ The CI pipeline (`desktop-release.yml`) triggers on the tag and:
 3. Validates that the signing credentials required for the public desktop release lanes are present
 4. Builds signed Windows, macOS, and Linux bundles
 5. Verifies the updater artifacts required by each platform contract before upload
-6. Combines platform signatures and asset URLs into one static `latest.json`, rechecks the tag and uploads the release assets
+6. Combines platform signatures and URLs into one static `latest.json`, checks the tag, and verifies every payload and its signed version against the public key embedded in the application before upload
 
 ### Files that must all carry the same version
 
@@ -57,7 +57,7 @@ The CI script `scripts/release/configure-updater.mjs` rewrites `plugins.updater`
 
 | Secrets present | Written config | Updater behavior |
 |---|---|---|
-| `TAURI_UPDATER_PUBKEY` **and** `TAURI_SIGNING_PRIVATE_KEY` | `{ active: true, endpoints: [...], pubkey: "<key>" }` | Fully enabled |
+| `TAURI_UPDATER_PUBKEY` **and** `TAURI_SIGNING_PRIVATE_KEY` | `{ active: true, requireSignedVersion: true, endpoints: [...], pubkey: "<key>" }` | Fully enabled |
 | Either secret missing | `{ active: false, pubkey: "" }` | Disabled; no update checks |
 
 **Critical:** `pubkey` must always be present. `tauri-plugin-updater ≥ 2.10.0` deserializes the config into a Rust struct where `pubkey: String` has no `#[serde(default)]`. Omitting the field causes a fatal startup panic even when `active: false`.
@@ -71,7 +71,7 @@ The CI script `scripts/release/configure-updater.mjs` rewrites `plugins.updater`
 The public desktop release lanes are now opinionated:
 
 - **Windows:** `NSIS -setup.exe` is the canonical end-user installer. It is built in `currentUser` mode and is the bundle referenced by the updater lane.
-- **macOS:** `.dmg` is the canonical first-install artifact. The updater lane uses the generated `.app.tar.gz` plus `.sig`.
+- **macOS:** `.dmg` is the canonical first-install artifact. The release enables both `app` and `dmg` targets. Tauri produces the signed `.app.tar.gz` updater when the application bundle is explicitly selected.
 - **Linux:** the updater uses the AppImage and its matching `.AppImage.sig`. The publisher assembles the shared feed after the three platform builds.
 
 Do **not** treat `MSI` as the normal end-user Windows path. If an `MSI` is ever reintroduced, it must remain a separate manual/enterprise lane with its own explicit upgrade contract.

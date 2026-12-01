@@ -331,7 +331,7 @@ fn sample_workload(config: &Config, cancel: &impl CancelCheck) -> anyhow::Result
 
     let estimated_total_tokens = estimate_total_tokens(&sampled);
     let estimated_unique_tokens =
-        (estimated_total_tokens * sampled.sample_unique_ratio * 0.25).ceil() as usize;
+        (estimated_total_tokens * sampled.sample_unique_ratio).ceil() as usize;
     sampled.reserve_hint = estimated_unique_tokens.clamp(MIN_STORE_RESERVE, MAX_STORE_RESERVE);
     Ok(sampled)
 }
@@ -490,7 +490,7 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
                 return Ok(());
             }
 
-            if store.insert(token) {
+            if store.insert_counted(token, stats.unique_tokens, stats.duplicates) {
                 stats.unique_tokens += 1;
                 pf_unique_new += 1;
                 if stats.unique_tokens % 100_000 == 0 {

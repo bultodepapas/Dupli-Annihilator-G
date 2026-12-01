@@ -38,6 +38,16 @@ impl RamStore {
         }
     }
 
+    /// Allocate eagerly when most inserts have been misses. Stable storage has
+    /// no borrowed entry API, so this saves a second lookup on new tokens.
+    #[inline]
+    pub(crate) fn insert_counted(&mut self, token: &str, unique: u64, duplicates: u64) -> bool {
+        match self {
+            Self::Stable(set) if unique > duplicates.saturating_mul(3) => set.insert(token.into()),
+            _ => self.insert(token),
+        }
+    }
+
     pub fn into_tokens(self) -> Vec<Box<str>> {
         match self {
             Self::Stable(set) => set.into_iter().collect(),

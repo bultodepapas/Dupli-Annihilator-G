@@ -777,14 +777,14 @@ $historyEntryPath = Join-Path $outputRoot "history-entry-$timestamp.md"
 $latestHistoryEntryPath = Join-Path $outputRoot "latest-history-entry.md"
 
 $resultRows | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
-$resultRows | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath $csvPath -Encoding UTF8
+$resultRows | ConvertTo-Csv | Set-Content -LiteralPath $csvPath -Encoding UTF8
 $resultRows | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $latestJsonPath -Encoding UTF8
-$resultRows | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath $latestCsvPath -Encoding UTF8
+$resultRows | ConvertTo-Csv | Set-Content -LiteralPath $latestCsvPath -Encoding UTF8
 
 $validationRows | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $validationJsonPath -Encoding UTF8
-$validationRows | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath $validationCsvPath -Encoding UTF8
+$validationRows | ConvertTo-Csv | Set-Content -LiteralPath $validationCsvPath -Encoding UTF8
 $validationRows | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $latestValidationJsonPath -Encoding UTF8
-$validationRows | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath $latestValidationCsvPath -Encoding UTF8
+$validationRows | ConvertTo-Csv | Set-Content -LiteralPath $latestValidationCsvPath -Encoding UTF8
 
 $commandParts = @(
     "pwsh -NoProfile -File scripts/bench/run-real-corpus.ps1"

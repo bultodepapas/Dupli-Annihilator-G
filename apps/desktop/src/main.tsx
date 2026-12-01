@@ -49,6 +49,14 @@ type EmittedEvent = {
   payload: Record<string, unknown>;
 };
 
+type AuxiliaryTool = "checker" | "frequency" | "fuzzy" | "set";
+
+type AuxiliaryRequest = {
+  id: string;
+  registration: Promise<void>;
+  cancelRequest: Promise<void> | null;
+};
+
 function commandErrorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
@@ -1736,6 +1744,7 @@ type FuzzyClusterPanelProps = {
   outputPath: string;
   status: "idle" | "running" | "done" | "error";
   workUnavailable: boolean;
+  cancelControl: React.ReactNode;
   result: FuzzyClusterResult | null;
   message: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
@@ -1753,6 +1762,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
   outputPath,
   status,
   workUnavailable,
+  cancelControl,
   result,
   message,
   tr,
@@ -1820,6 +1830,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
         >
           {busy ? tr("fuzzy.running") : tr("fuzzy.run")}
         </button>
+        {cancelControl}
       </div>
 
       {message && (
@@ -1870,6 +1881,7 @@ type SetOpPanelProps = {
   outputPath: string;
   status: "idle" | "running" | "done" | "error";
   workUnavailable: boolean;
+  cancelControl: React.ReactNode;
   result: SetOpResult | null;
   message: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
@@ -1890,6 +1902,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
   outputPath,
   status,
   workUnavailable,
+  cancelControl,
   result,
   message,
   tr,
@@ -1982,6 +1995,7 @@ const SetOpPanel = React.memo(function SetOpPanel({
         >
           {busy ? tr("setop.running") : tr("setop.run")}
         </button>
+        {cancelControl}
       </div>
 
       {message && (
@@ -2017,6 +2031,7 @@ type FrequencyPanelProps = {
   freqTopN: number;
   freqStatus: "idle" | "analyzing" | "done" | "error";
   workUnavailable: boolean;
+  cancelControl: React.ReactNode;
   freqResult: FrequencyResponse | null;
   freqMessage: string;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
@@ -2031,6 +2046,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
   freqTopN,
   freqStatus,
   workUnavailable,
+  cancelControl,
   freqResult,
   freqMessage,
   tr,
@@ -2078,6 +2094,7 @@ const FrequencyPanel = React.memo(function FrequencyPanel({
         >
           {busy ? tr("freq.analyzing") : tr("freq.analyze")}
         </button>
+        {cancelControl}
       </div>
 
       {freqMessage && (
@@ -2130,6 +2147,7 @@ type WordCheckerPanelProps = {
   checkerPath: string;
   checkerStatus: "idle" | "loading" | "ready" | "error";
   workUnavailable: boolean;
+  cancelControl: React.ReactNode;
   checkerWordCount: number;
   checkerWord: string;
   checkerResult: "found" | "not_found" | null;
@@ -2146,6 +2164,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
   checkerPath,
   checkerStatus,
   workUnavailable,
+  cancelControl,
   checkerWordCount,
   checkerWord,
   checkerResult,
@@ -2182,6 +2201,7 @@ const WordCheckerPanel = React.memo(function WordCheckerPanel({
         >
           {checkerStatus === "loading" ? tr("checker.loading") : tr("checker.load")}
         </button>
+        {cancelControl}
       </div>
 
       {checkerStatus === "ready" && (
@@ -2244,6 +2264,9 @@ function App() {
   const [reportMessage, setReportMessage] = React.useState("");
   const [inputsDragActive, setInputsDragActive] = React.useState(false);
   const [pendingOperation, setPendingOperation] = React.useState<"start" | "tool" | null>(null);
+  const [activeAuxiliary, setActiveAuxiliary] = React.useState<AuxiliaryTool | null>(null);
+  const [auxiliaryCancelPending, setAuxiliaryCancelPending] = React.useState(false);
+  const [auxiliaryCancelMessage, setAuxiliaryCancelMessage] = React.useState("");
   const [updateStatus, setUpdateStatus] = React.useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] = React.useState<AvailableUpdate | null>(null);
   const [updateDownloadPct, setUpdateDownloadPct] = React.useState<number | null>(null);
@@ -2284,6 +2307,7 @@ function App() {
   const pollingErrorRef = React.useRef(false);
   const startPendingRef = React.useRef(false);
   const workPendingRef = React.useRef(false);
+  const auxiliaryRequestRef = React.useRef<AuxiliaryRequest | null>(null);
   const outputPathRevision = React.useRef(0);
   const checkerRevision = React.useRef(0);
   const checkerQueryRevision = React.useRef(0);
@@ -2346,6 +2370,54 @@ function App() {
   const finishWork = React.useCallback(() => {
     workPendingRef.current = false;
     setPendingOperation(null);
+  }, []);
+
+  const runAuxiliary = React.useCallback(async <T,>(
+    tool: AuxiliaryTool,
+    command: string,
+    args: Record<string, unknown>,
+  ): Promise<T> => {
+    const nonce = crypto.getRandomValues(new Uint32Array(4));
+    const id = Array.from(nonce, (part) => part.toString(16).padStart(8, "0")).join("");
+    const operation: AuxiliaryRequest = {
+      id,
+      registration: invoke<void>("prepare_auxiliary_operation", { operationId: id }),
+      cancelRequest: null,
+    };
+    auxiliaryRequestRef.current = operation;
+    setActiveAuxiliary(tool);
+    setAuxiliaryCancelPending(false);
+    setAuxiliaryCancelMessage("");
+    try {
+      await operation.registration;
+      // If Cancel was clicked before the reservation completed, mark the token first.
+      if (operation.cancelRequest) await operation.cancelRequest;
+      return await invoke<T>(command, { ...args, operationId: id });
+    } finally {
+      auxiliaryRequestRef.current = null;
+      setActiveAuxiliary(null);
+    }
+  }, []);
+
+  const cancelAuxiliary = React.useCallback(() => {
+    const operation = auxiliaryRequestRef.current;
+    if (!operation || operation.cancelRequest) return;
+    setAuxiliaryCancelPending(true);
+    setAuxiliaryCancelMessage(t(localeRef.current, "message.cancel_requested"));
+    operation.cancelRequest = operation.registration.then(async () => {
+      const response = await invoke<{ acknowledged: boolean }>("cancel_auxiliary_operation", {
+        operationId: operation.id,
+      });
+      if (auxiliaryRequestRef.current === operation && !response.acknowledged) {
+        setAuxiliaryCancelMessage("");
+      }
+    }).catch((error: unknown) => {
+      if (auxiliaryRequestRef.current === operation) {
+        operation.cancelRequest = null;
+        setAuxiliaryCancelPending(false);
+        setAuxiliaryCancelMessage(t(localeRef.current, "message.cancel_failed", { detail: commandErrorMessage(error) }));
+      }
+    });
   }, []);
 
   const changeOutputPath = React.useCallback((outputPath: string) => {
@@ -3089,19 +3161,20 @@ function App() {
     setCheckerResult(null);
     setCheckerMessage("");
     try {
-      const res = await invoke<{ wordCount: number }>("load_wordlist_for_checker", { path });
+      const res = await runAuxiliary<{ wordCount: number }>("checker", "load_wordlist_for_checker", { path });
       if (revision !== checkerRevision.current) return;
       setCheckerWordCount(res.wordCount);
       setLoadedCheckerPath(path);
       setCheckerStatus("ready");
     } catch (err) {
       if (revision !== checkerRevision.current) return;
-      setCheckerStatus("error");
-      setCheckerMessage(t(localeRef.current, "checker.load_failed", { detail: commandErrorMessage(err) }));
+      const canceled = commandErrorHasCategory(err, "canceled");
+      setCheckerStatus(canceled ? "idle" : "error");
+      setCheckerMessage(t(localeRef.current, canceled ? "message.canceled" : "checker.load_failed", { detail: commandErrorMessage(err) }));
     } finally {
       finishWork();
     }
-  }, [beginWork, checkerPath, finishWork]);
+  }, [beginWork, checkerPath, finishWork, runAuxiliary]);
 
   const checkWord = React.useCallback(async () => {
     const word = checkerWord.trim();
@@ -3146,18 +3219,19 @@ function App() {
     setFreqResult(null);
     setFreqMessage("");
     try {
-      const res = await invoke<FrequencyResponse>("run_frequency_analysis", {
+      const res = await runAuxiliary<FrequencyResponse>("frequency", "run_frequency_analysis", {
         req: { inputs, topN: freqTopN, trim: true, dropEmpty: true },
       });
       setFreqResult(res);
       setFreqStatus("done");
     } catch (err) {
-      setFreqStatus("error");
-      setFreqMessage(t(localeRef.current, "freq.error", { detail: commandErrorMessage(err) }));
+      const canceled = commandErrorHasCategory(err, "canceled");
+      setFreqStatus(canceled ? "idle" : "error");
+      setFreqMessage(t(localeRef.current, canceled ? "message.canceled" : "freq.error", { detail: commandErrorMessage(err) }));
     } finally {
       finishWork();
     }
-  }, [beginWork, finishWork, freqInputs, freqTopN]);
+  }, [beginWork, finishWork, freqInputs, freqTopN, runAuxiliary]);
 
   const pickFuzzyFiles = React.useCallback(async () => {
     try {
@@ -3197,7 +3271,7 @@ function App() {
     setFuzzyMessage("");
     try {
       const res = await runWithOverwrite(output, false, localeRef.current, (allowOverwrite) =>
-        invoke<FuzzyClusterResult>("run_fuzzy_cluster", { req: { inputs, output, allowOverwrite, maxEditDistance: fuzzyMaxEdit } }),
+        runAuxiliary<FuzzyClusterResult>("fuzzy", "run_fuzzy_cluster", { req: { inputs, output, allowOverwrite, maxEditDistance: fuzzyMaxEdit } }),
       );
       if (!res) {
         setFuzzyStatus("idle");
@@ -3215,12 +3289,13 @@ function App() {
         }),
       );
     } catch (err) {
-      setFuzzyStatus("error");
-      setFuzzyMessage(t(localeRef.current, "fuzzy.error", { detail: commandErrorMessage(err) }));
+      const canceled = commandErrorHasCategory(err, "canceled");
+      setFuzzyStatus(canceled ? "idle" : "error");
+      setFuzzyMessage(t(localeRef.current, canceled ? "message.canceled" : "fuzzy.error", { detail: commandErrorMessage(err) }));
     } finally {
       finishWork();
     }
-  }, [beginWork, finishWork, fuzzyInputs, fuzzyOutput, fuzzyMaxEdit]);
+  }, [beginWork, finishWork, fuzzyInputs, fuzzyOutput, fuzzyMaxEdit, runAuxiliary]);
 
   const pickSetopFiles = React.useCallback(async (side: "left" | "right") => {
     try {
@@ -3262,7 +3337,7 @@ function App() {
     setSetopMessage("");
     try {
       const res = await runWithOverwrite(output, false, localeRef.current, (allowOverwrite) =>
-        invoke<SetOpResult>("run_set_op", { req: { left, right, op: setopOp, output, allowOverwrite } }),
+        runAuxiliary<SetOpResult>("set", "run_set_op", { req: { left, right, op: setopOp, output, allowOverwrite } }),
       );
       if (!res) {
         setSetopStatus("idle");
@@ -3279,12 +3354,13 @@ function App() {
         }),
       );
     } catch (err) {
-      setSetopStatus("error");
-      setSetopMessage(t(localeRef.current, "setop.error", { detail: commandErrorMessage(err) }));
+      const canceled = commandErrorHasCategory(err, "canceled");
+      setSetopStatus(canceled ? "idle" : "error");
+      setSetopMessage(t(localeRef.current, canceled ? "message.canceled" : "setop.error", { detail: commandErrorMessage(err) }));
     } finally {
       finishWork();
     }
-  }, [beginWork, finishWork, setopLeft, setopRight, setopOp, setopOutput]);
+  }, [beginWork, finishWork, runAuxiliary, setopLeft, setopRight, setopOp, setopOutput]);
 
   const onLocaleChange = React.useCallback((l: Locale) => {
     setLocale(l);
@@ -3318,6 +3394,15 @@ function App() {
   }, [exactFormLocked]);
 
   // ── Render ──────────────────────────────────────────────────────────────────
+
+  const cancelControl = activeAuxiliary ? (
+    <>
+      <button className="danger" type="button" disabled={auxiliaryCancelPending} onClick={cancelAuxiliary}>
+        {tr("button.cancel")}
+      </button>
+      {auxiliaryCancelMessage && <span role="status">{auxiliaryCancelMessage}</span>}
+    </>
+  ) : null;
 
   return (
     <div className={`app ${isFocusMode ? "app-running" : ""}`}>
@@ -3402,6 +3487,7 @@ function App() {
                     checkerPath={checkerPath}
                     checkerStatus={checkerStatus}
                     workUnavailable={workUnavailable}
+                    cancelControl={activeAuxiliary === "checker" ? cancelControl : null}
                     checkerWordCount={checkerWordCount}
                     checkerWord={checkerWord}
                     checkerResult={checkerResult}
@@ -3421,6 +3507,7 @@ function App() {
                     freqTopN={freqTopN}
                     freqStatus={freqStatus}
                     workUnavailable={workUnavailable}
+                    cancelControl={activeAuxiliary === "frequency" ? cancelControl : null}
                     freqResult={freqResult}
                     freqMessage={freqMessage}
                     tr={tr}
@@ -3438,6 +3525,7 @@ function App() {
                     outputPath={fuzzyOutput}
                     status={fuzzyStatus}
                     workUnavailable={workUnavailable}
+                    cancelControl={activeAuxiliary === "fuzzy" ? cancelControl : null}
                     result={fuzzyResult}
                     message={fuzzyMessage}
                     tr={tr}
@@ -3458,6 +3546,7 @@ function App() {
                     outputPath={setopOutput}
                     status={setopStatus}
                     workUnavailable={workUnavailable}
+                    cancelControl={activeAuxiliary === "set" ? cancelControl : null}
                     result={setopResult}
                     message={setopMessage}
                     tr={tr}

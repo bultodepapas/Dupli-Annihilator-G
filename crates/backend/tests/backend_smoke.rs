@@ -1,6 +1,7 @@
 use dedupe_backend::{
     ApiDiskAlphabeticalMode, ApiMode, ApiOrdering, ApiSetOp, BackendJobEvent, BackendService,
-    CancelJobRequest, FrequencyRequest, SetOpRequest, StartJobConfig, StartJobRequest,
+    CancelCheck, CancelJobRequest, CancellationToken, FrequencyRequest, SetOpRequest,
+    StartJobConfig, StartJobRequest,
 };
 use std::cell::Cell;
 use std::fs;
@@ -453,7 +454,7 @@ fn discovery_can_be_canceled_before_job_admission() {
             make_ram_config(dir.path().to_path_buf(), output.clone()),
             || {
                 checks.set(checks.get() + 1);
-                checks.get() >= 4
+                checks.get() >= 5
             },
         )
         .unwrap_err();
@@ -521,4 +522,79 @@ fn frequency_reports_raw_tokens_and_rejects_single_filter_bound() {
         backend.run_frequency_analysis(req).unwrap_err().category,
         "invalid_config"
     );
+}
+
+struct CancelBeforePublish;
+
+impl CancelCheck for CancelBeforePublish {
+    fn begin_commit(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn cancellation_before_tool_publication_preserves_existing_outputs_and_checker() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("new.txt");
+    let previous_list = dir.path().join("old.txt");
+    let output = dir.path().join("result.txt");
+    fs::write(&input, b"alpha alpah").unwrap();
+    fs::write(&previous_list, b"known").unwrap();
+    fs::write(&output, b"previous result").unwrap();
+
+    let backend = BackendService::new();
+    backend
+        .load_wordlist_for_checker(previous_list.to_str().unwrap().to_string())
+        .unwrap();
+    let err = backend
+        .load_wordlist_for_checker_with_control(
+            input.to_str().unwrap().to_string(),
+            &CancelBeforePublish,
+        )
+        .unwrap_err();
+    assert_eq!(err.category, "canceled");
+    assert!(backend.check_word("known".to_string()).unwrap().found);
+    assert!(!backend.check_word("alpha".to_string()).unwrap().found);
+
+    let fuzzy = serde_json::from_value(serde_json::json!({
+        "inputs": [input], "output": output, "allowOverwrite": true,
+    }))
+    .unwrap();
+    let err = backend
+        .run_fuzzy_cluster_with_control(fuzzy, &CancelBeforePublish)
+        .unwrap_err();
+    assert_eq!(err.category, "canceled");
+    assert_eq!(fs::read(&output).unwrap(), b"previous result");
+
+    let set = serde_json::from_value(serde_json::json!({
+        "left": [input], "right": [previous_list], "op": "union", "output": output,
+        "allowOverwrite": true,
+    }))
+    .unwrap();
+    let err = backend
+        .run_set_op_with_control(set, &CancelBeforePublish)
+        .unwrap_err();
+    assert_eq!(err.category, "canceled");
+    assert_eq!(fs::read(output).unwrap(), b"previous result");
+}
+
+#[test]
+fn frequency_cancellation_survives_discovery_and_return_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("in.txt"), b"one two three").unwrap();
+    let req: FrequencyRequest = serde_json::from_value(serde_json::json!({
+        "inputs": [dir.path()],
+    }))
+    .unwrap();
+    let backend = BackendService::new();
+    let already_canceled = CancellationToken::new();
+    already_canceled.cancel();
+    let err = backend
+        .run_frequency_analysis_with_control(req.clone(), &already_canceled)
+        .unwrap_err();
+    assert_eq!(err.category, "canceled");
+    let err = backend
+        .run_frequency_analysis_with_control(req, &CancelBeforePublish)
+        .unwrap_err();
+    assert_eq!(err.category, "canceled");
 }

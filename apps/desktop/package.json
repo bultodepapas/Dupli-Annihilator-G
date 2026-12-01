@@ -7,7 +7,7 @@
     "dev": "npx vite --host 127.0.0.1 --port 1420",
     "build": "npx tsc -b && npx vite build",
     "preview": "npx vite preview --host 127.0.0.1 --port 4173",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test tests/desktop.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

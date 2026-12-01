@@ -13,6 +13,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const MERGE_FAN_IN: usize = 16;
+const PARALLEL_BUCKET_MERGE_FAN_IN: usize = 3;
 
 #[derive(Clone, Copy)]
 enum Order {
@@ -171,7 +172,11 @@ impl<'a> Runs<'a> {
         Ok(())
     }
 
-    fn prepare_merge(&mut self, cancel: &impl CancelCheck) -> anyhow::Result<()> {
+    fn prepare_merge(
+        &mut self,
+        max_fan_in: usize,
+        cancel: &impl CancelCheck,
+    ) -> anyhow::Result<()> {
         self.flush(cancel)?;
         self.buffer = Vec::new();
         let max_token = self
@@ -180,7 +185,7 @@ impl<'a> Runs<'a> {
             .map(|run| run.max_token_bytes)
             .max()
             .unwrap_or_default();
-        let fan_in = (self.byte_limit / (max_token + IO_BUFFER_BYTES)).clamp(2, MERGE_FAN_IN);
+        let fan_in = (self.byte_limit / (max_token + IO_BUFFER_BYTES)).clamp(2, max_fan_in);
         while self.files.len() > fan_in {
             let files = std::mem::take(&mut self.files);
             for batch in files.chunks(fan_in) {
@@ -340,7 +345,7 @@ pub fn external_sort_global<P: ProgressSink>(
     }
 
     progress.on_event(ProgressEvent::Stage("MergingRuns"));
-    let prepared = runs.prepare_merge(cancel);
+    let prepared = runs.prepare_merge(MERGE_FAN_IN, cancel);
     stats.duplicates = runs.duplicates;
     stats.report_counts(progress);
     prepared?;
@@ -387,7 +392,9 @@ pub(crate) fn reduce_large_bucket(
         by_text.push(&line, total, cancel)?;
         total += 1;
     }
-    by_text.prepare_merge(cancel)?;
+    drop(reader);
+    drop(line);
+    by_text.prepare_merge(PARALLEL_BUCKET_MERGE_FAN_IN, cancel)?;
 
     let mut result = BufWriter::with_capacity(IO_BUFFER_BYTES, File::create(destination)?);
     let mut unique = 0;
@@ -398,7 +405,7 @@ pub(crate) fn reduce_large_bucket(
         by_text.visit(cancel, &mut duplicates, |record| {
             by_ordinal.push(&record.text, record.ordinal, cancel)
         })?;
-        by_ordinal.prepare_merge(cancel)?;
+        by_ordinal.prepare_merge(PARALLEL_BUCKET_MERGE_FAN_IN, cancel)?;
         by_ordinal.visit(cancel, &mut duplicates, |record| {
             unique += 1;
             write_line(&mut result, &record.text)?;
@@ -444,7 +451,7 @@ mod tests {
                     .unwrap();
             }
         }
-        runs.prepare_merge(&NoCancel).unwrap();
+        runs.prepare_merge(MERGE_FAN_IN, &NoCancel).unwrap();
         assert_eq!(runs.files.len(), 2);
         let mut actual = Vec::new();
         let mut final_duplicates = 0;

@@ -81,7 +81,8 @@ impl WritableBuckets {
             if buffer.capacity() == 0 {
                 buffer.reserve_exact(self.buffer_limit);
             }
-            write_line(buffer, token)?;
+            buffer.extend_from_slice(token.as_bytes());
+            buffer.push(b'\n');
         }
         Ok(())
     }
@@ -283,8 +284,7 @@ fn reduce_bucket(
         if processed % 1024 == 0 {
             ensure_not_canceled(cancel)?;
         }
-        processed += 1;
-        if store.insert(&line) {
+        if store.insert_counted(&line, unique_tokens, processed - unique_tokens) {
             used_bytes += SET_ENTRY_BYTES + line.len();
             if used_bytes > max_bytes {
                 drop(store);
@@ -306,6 +306,7 @@ fn reduce_bucket(
             }
             unique_tokens += 1;
         }
+        processed += 1;
     }
 
     let file = File::create(&reduced_path)?;

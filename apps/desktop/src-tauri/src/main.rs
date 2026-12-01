@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auxiliary;
+
+use auxiliary::{AuxiliaryCancellation, AuxiliaryOperations};
 use dedupe_backend::{
-    AppInfo, BackendService, CancelJobRequest, CancelJobResponse, CheckWordResponse, CommandError,
-    EmittedEvent, FrequencyRequest, FrequencyResponse, FuzzyClusterRequest, FuzzyClusterResponse,
-    LoadCheckerResponse, RuntimeState, SetOpRequest, SetOpResponse, StartJobRequest,
-    StartJobResponse,
+    AppInfo, BackendService, CancelCheck, CancelJobRequest, CancelJobResponse, CheckWordResponse,
+    CommandError, EmittedEvent, FrequencyRequest, FrequencyResponse, FuzzyClusterRequest,
+    FuzzyClusterResponse, LoadCheckerResponse, RuntimeState, SetOpRequest, SetOpResponse,
+    StartJobRequest, StartJobResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -17,6 +20,7 @@ use std::time::Duration;
 struct AppState {
     backend: Arc<BackendService>,
     processing: Arc<AtomicBool>,
+    auxiliary: AuxiliaryOperations,
 }
 
 struct ProcessingGuard(Arc<AtomicBool>);
@@ -28,6 +32,33 @@ impl Drop for ProcessingGuard {
 }
 
 impl AppState {
+    async fn run_auxiliary<T: Send + 'static>(
+        &self,
+        operation_id: Option<String>,
+        operation: impl FnOnce(&BackendService, &AuxiliaryCancellation) -> Result<T, CommandError>
+            + Send
+            + 'static,
+    ) -> Result<T, CommandError> {
+        let worker = self.auxiliary.claim(operation_id)?;
+        self.run_background(move |backend| {
+            let worker = worker;
+            let canceled = || CommandError {
+                category: "canceled".into(),
+                message: "Operation canceled.".into(),
+                detail: None,
+            };
+            if worker.cancellation.is_canceled() {
+                return Err(canceled());
+            }
+            let result = operation(backend, &worker.cancellation);
+            if !worker.cancellation.begin_commit() {
+                return Err(canceled());
+            }
+            result
+        })
+        .await
+    }
+
     async fn run_background<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&BackendService) -> Result<T, CommandError> + Send + 'static,
@@ -172,12 +203,32 @@ fn export_summary_json(req: ExportSummaryJsonRequest) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn prepare_auxiliary_operation(
+    state: tauri::State<'_, AppState>,
+    operation_id: String,
+) -> Result<(), CommandError> {
+    state.auxiliary.prepare(operation_id)
+}
+
+#[tauri::command]
+fn cancel_auxiliary_operation(
+    state: tauri::State<'_, AppState>,
+    operation_id: String,
+) -> Result<CancelJobResponse, CommandError> {
+    let acknowledged = state.auxiliary.cancel(&operation_id)?;
+    Ok(CancelJobResponse { acknowledged })
+}
+
+#[tauri::command]
 async fn load_wordlist_for_checker(
     state: tauri::State<'_, AppState>,
     path: String,
+    operation_id: Option<String>,
 ) -> Result<LoadCheckerResponse, CommandError> {
     state
-        .run_background(move |backend| backend.load_wordlist_for_checker(path))
+        .run_auxiliary(operation_id, move |backend, cancel| {
+            backend.load_wordlist_for_checker_with_control(path, cancel)
+        })
         .await
 }
 
@@ -193,9 +244,12 @@ fn check_word(
 async fn run_frequency_analysis(
     state: tauri::State<'_, AppState>,
     req: FrequencyRequest,
+    operation_id: Option<String>,
 ) -> Result<FrequencyResponse, CommandError> {
     state
-        .run_background(move |backend| backend.run_frequency_analysis(req))
+        .run_auxiliary(operation_id, move |backend, cancel| {
+            backend.run_frequency_analysis_with_control(req, cancel)
+        })
         .await
 }
 
@@ -203,9 +257,12 @@ async fn run_frequency_analysis(
 async fn run_set_op(
     state: tauri::State<'_, AppState>,
     req: SetOpRequest,
+    operation_id: Option<String>,
 ) -> Result<SetOpResponse, CommandError> {
     state
-        .run_background(move |backend| backend.run_set_op(req))
+        .run_auxiliary(operation_id, move |backend, cancel| {
+            backend.run_set_op_with_control(req, cancel)
+        })
         .await
 }
 
@@ -213,9 +270,12 @@ async fn run_set_op(
 async fn run_fuzzy_cluster(
     state: tauri::State<'_, AppState>,
     req: FuzzyClusterRequest,
+    operation_id: Option<String>,
 ) -> Result<FuzzyClusterResponse, CommandError> {
     state
-        .run_background(move |backend| backend.run_fuzzy_cluster(req))
+        .run_auxiliary(operation_id, move |backend, cancel| {
+            backend.run_fuzzy_cluster_with_control(req, cancel)
+        })
         .await
 }
 
@@ -250,6 +310,8 @@ fn with_app_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             open_output_folder,
             export_summary_json,
             open_external_url,
+            prepare_auxiliary_operation,
+            cancel_auxiliary_operation,
             load_wordlist_for_checker,
             check_word,
             run_frequency_analysis,

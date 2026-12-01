@@ -21,7 +21,7 @@ if (!targetVersion) {
   process.exit(1);
 }
 
-if (!/^\d+\.\d+\.\d+$/.test(targetVersion)) {
+if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(targetVersion)) {
   console.error(`Invalid version '${targetVersion}'. Expected strict semver format X.Y.Z.`);
   process.exit(1);
 }

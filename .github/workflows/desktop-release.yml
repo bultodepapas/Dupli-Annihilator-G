@@ -204,7 +204,7 @@ jobs:
           node .release-tools/scripts/release/configure-updater.mjs
 
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "2.10.1" --locked
+        run: cargo install tauri-cli --version "=2.13.0" --locked
 
       - name: Build desktop bundle
         if: ${{ needs.verify-release.outputs.release_tag != '' }}
@@ -293,6 +293,14 @@ jobs:
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_SHA"
           node .release-tools/scripts/release/updater-assets.mjs aggregate platform-artifacts release-assets "$GITHUB_REPOSITORY" "$RELEASE_TAG"
+
+      - name: Verify updater signatures against the application public key
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          node .release-tools/scripts/release/updater-assets.mjs verify release-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
