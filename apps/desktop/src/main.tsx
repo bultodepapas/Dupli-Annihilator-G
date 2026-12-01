@@ -169,11 +169,12 @@ type FormState = {
   trim: boolean;
   dropEmpty: boolean;
   dropByLength: boolean;
-  dropLengthMin: number;
-  dropLengthMax: number;
+  dropLengthMin: number | null;
+  dropLengthMax: number | null;
   perFileStats: boolean;
-  diskBuckets: number;
-  diskRunBytes: number;
+  diskBuckets: number | null;
+  diskRunBytes: number | null;
+  diskSettingsEdited: boolean;
 };
 
 const DEFAULT_FORM: FormState = {
@@ -193,7 +194,13 @@ const DEFAULT_FORM: FormState = {
   perFileStats: false,
   diskBuckets: 256,
   diskRunBytes: 256 * 1024 * 1024,
+  diskSettingsEdited: false,
 };
+
+// Match Config::validate in crates/core/src/config.rs.
+const MIN_DISK_BUCKETS = 8;
+const MAX_DISK_BUCKETS = 4096;
+const MIN_DISK_RUN_BYTES = 1_000_000;
 
 const EXAMPLE_FOLDER = navigator.platform.startsWith("Win") ? "C:\\data\\" : "/tmp/";
 const LOCALE_STORAGE_KEY = "dupli.locale";
@@ -716,33 +723,70 @@ function buildSummaryBadge(summary: RunSummary): { text: string; cls: string } {
   return { text: "SUCCESS", cls: "summary-badge-success" };
 }
 
-function validateForm(form: FormState, inputCount: number, tr: (key: I18nKey, params?: Record<string, string | number>) => string): string[] {
-  const errors: string[] = [];
+type ValidationField = "input-paths" | "output-path" | "disk-buckets" | "disk-run-bytes" |
+  "length-minimum" | "length-maximum" | "output-separator";
+type ValidationErrors = Partial<Record<ValidationField, string>>;
+
+function validateForm(
+  form: FormState,
+  inputCount: number,
+  tr: (key: I18nKey, params?: Record<string, string | number>) => string,
+  numberFormat: Intl.NumberFormat,
+): ValidationErrors {
+  const errors: ValidationErrors = {};
   if (inputCount === 0) {
-    errors.push(tr("validation.inputs_required"));
+    errors["input-paths"] = tr("validation.inputs_required");
   }
   if (form.outputPath.trim().length === 0) {
-    errors.push(tr("validation.output_required"));
+    errors["output-path"] = tr("validation.output_required");
+  }
+  if (form.mode !== "ram") {
+    if (!integerInRange(form.diskBuckets, MIN_DISK_BUCKETS, MAX_DISK_BUCKETS)) {
+      errors["disk-buckets"] = tr("validation.disk_buckets_range", {
+        min: numberFormat.format(MIN_DISK_BUCKETS),
+        max: numberFormat.format(MAX_DISK_BUCKETS),
+      });
+    }
+    if (!integerInRange(form.diskRunBytes, MIN_DISK_RUN_BYTES, Number.MAX_SAFE_INTEGER)) {
+      errors["disk-run-bytes"] = form.diskRunBytes !== null && form.diskRunBytes > Number.MAX_SAFE_INTEGER
+        ? tr("validation.disk_run_bytes_max", { max: numberFormat.format(Number.MAX_SAFE_INTEGER) })
+        : tr("validation.disk_run_bytes_min", { min: numberFormat.format(MIN_DISK_RUN_BYTES) });
+    }
+  }
+  if (form.dropByLength) {
+    const { dropLengthMin: min, dropLengthMax: max } = form;
+    const validMin = integerInRange(min, 1, 10);
+    const validMax = integerInRange(max, 1, 10);
+    if (!validMin) errors["length-minimum"] = tr("validation.word_length_bound");
+    if (!validMax) errors["length-maximum"] = tr("validation.word_length_bound");
+    if (validMin && validMax && min > max) {
+      errors["length-minimum"] = tr("validation.word_length_range");
+    }
   }
   if (form.separator.length === 0) {
-    errors.push(tr("validation.separator_required"));
-  }
-  if (form.dropByLength && !isValidLengthRange(form.dropLengthMin, form.dropLengthMax)) {
-    errors.push(tr("validation.word_length_range"));
-  }
-  if (form.mode === "disk") {
-    if (!Number.isSafeInteger(form.diskBuckets) || form.diskBuckets < 8) {
-      errors.push(tr("validation.disk_buckets_min"));
-    }
-    if (!Number.isSafeInteger(form.diskRunBytes) || form.diskRunBytes < 1_000_000) {
-      errors.push(tr("validation.disk_run_bytes_min"));
-    }
+    errors["output-separator"] = tr("validation.separator_required");
   }
   return errors;
 }
 
-function isValidLengthRange(min: number, max: number): boolean {
-  return Number.isInteger(min) && Number.isInteger(max) && min >= 1 && min <= max && max <= 10;
+function integerInRange(value: number | null, min: number, max: number): value is number {
+  return value !== null && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function numericInputValue(input: HTMLInputElement): number | null {
+  return Number.isNaN(input.valueAsNumber) ? null : input.valueAsNumber;
+}
+
+function validationProps(field: ValidationField, message?: string, hintId?: string) {
+  const errorId = message ? `${field}-error` : undefined;
+  return {
+    "aria-invalid": Boolean(message),
+    "aria-describedby": hintId && errorId ? `${hintId} ${errorId}` : hintId ?? errorId,
+  };
+}
+
+function FieldValidation({ field, message }: { field: ValidationField; message?: string }) {
+  return message ? <small id={`${field}-error`} className="field-validation">{message}</small> : null;
 }
 
 function statusKey(status: RunStatus): I18nKey {
@@ -798,7 +842,6 @@ async function resolveDefaultOutputPath(): Promise<string | null> {
 
 type TelemetryFooterProps = {
   progress: ProgressSnapshot;
-  validationErrors: readonly string[];
   runStatus: RunStatus;
   message: string;
   isFocusMode: boolean;
@@ -807,7 +850,6 @@ type TelemetryFooterProps = {
 
 const TelemetryFooter = React.memo(function TelemetryFooter({
   progress,
-  validationErrors,
   runStatus,
   message,
   isFocusMode,
@@ -886,13 +928,6 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
   return (
     <footer className="telemetry card">
       <h2>{tr("section.telemetry")}</h2>
-      {validationErrors.length > 0 && runStatus !== "running" ? (
-        <div className="errors">
-          {validationErrors.map((err) => (
-            <div key={err}>{err}</div>
-          ))}
-        </div>
-      ) : null}
       <div className="bar-wrap">
         <div className="bar" style={{ width: `${progressPercent ?? 0}%` }} />
       </div>
@@ -1161,6 +1196,7 @@ type SummaryScreenProps = {
   summaryStageRows: Array<[string, number]>;
   appInfo: AppInfo | null;
   canRun: boolean;
+  starting: boolean;
   workPending: boolean;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onOpenOutput: () => void;
@@ -1181,6 +1217,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
   summaryStageRows,
   appInfo,
   canRun,
+  starting,
   workPending,
   tr,
   onOpenOutput,
@@ -1405,7 +1442,9 @@ const SummaryScreen = React.memo(function SummaryScreen({
           <button className="secondary" onClick={onExportJson}>{tr("button.export_json")}</button>
           <button className="secondary" onClick={onClose}>{tr("button.close_report")}</button>
           <button className="secondary" disabled={workPending} onClick={onReset}>{tr("button.reset")}</button>
-          <button className="primary" disabled={!canRun} onClick={onRunAgain}>{tr("button.run_again")}</button>
+          <button className="primary" disabled={!canRun} aria-busy={starting} onClick={onRunAgain}>
+            {tr(starting ? "message.starting" : "button.run_again")}
+          </button>
         </div>
       </footer>
     </section>
@@ -1418,6 +1457,8 @@ type InputSectionProps = {
   inputsText: string;
   paths: readonly string[];
   outputPath: string;
+  inputsError?: string;
+  outputError?: string;
   runStatus: RunStatus;
   inputsDragActive: boolean;
   dropZoneRef: React.RefObject<HTMLDivElement>;
@@ -1434,6 +1475,8 @@ const InputSection = React.memo(function InputSection({
   inputsText,
   paths,
   outputPath,
+  inputsError,
+  outputError,
   runStatus,
   inputsDragActive,
   dropZoneRef,
@@ -1446,6 +1489,10 @@ const InputSection = React.memo(function InputSection({
   onPickOutputFile,
 }: InputSectionProps) {
   const [reviewing, setReviewing] = React.useState(false);
+  const [inputsEdited, setInputsEdited] = React.useState(false);
+  const [outputEdited, setOutputEdited] = React.useState(false);
+  const visibleInputsError = inputsEdited || reviewing ? inputsError : undefined;
+  const visibleOutputError = outputEdited ? outputError : undefined;
   const [undo, setUndo] = React.useState<{ before: string; after: string } | null>(null);
   const focusAfterRemoval = React.useRef<number | null>(null);
   const toggleRef = React.useRef<HTMLButtonElement>(null);
@@ -1491,6 +1538,7 @@ const InputSection = React.memo(function InputSection({
           {(paths.length > 0 || reviewing) && (
             <button id="input-review-toggle" type="button" ref={toggleRef} className="input-list-action"
               aria-controls="input-paths-view" aria-expanded={reviewing}
+              aria-describedby={reviewing && visibleInputsError ? "input-paths-error" : undefined}
               onClick={() => {
                 focusEditor.current = reviewing;
                 setReviewing(!reviewing);
@@ -1525,9 +1573,12 @@ const InputSection = React.memo(function InputSection({
               dir="ltr"
               id="input-paths"
               ref={inputPathsRef}
-              aria-describedby="input-drop-hint"
+              {...validationProps("input-paths", visibleInputsError, "input-drop-hint")}
               value={inputsText}
-              onChange={(e) => onInputsChange(e.target.value)}
+              onChange={(e) => {
+                setInputsEdited(true);
+                onInputsChange(e.target.value);
+              }}
               rows={8}
               placeholder={`${EXAMPLE_FOLDER}words.txt\n${EXAMPLE_FOLDER}book.pdf`}
             />
@@ -1548,16 +1599,23 @@ const InputSection = React.memo(function InputSection({
           )}
           <div className="drop-hint" id="input-drop-hint">{tr("hint.drop_files")}</div>
         </div>
+        <FieldValidation field="input-paths" message={visibleInputsError} />
       </div>
-      <label className="field">
-        <span>{tr("field.output")}</span>
+      <div className="field">
+        <label htmlFor="output-path">{tr("field.output")}</label>
         <input
+          id="output-path"
+          {...validationProps("output-path", visibleOutputError)}
           dir="ltr"
           value={outputPath}
-          onChange={(e) => onOutputPathChange(e.target.value)}
+          onChange={(e) => {
+            setOutputEdited(true);
+            onOutputPathChange(e.target.value);
+          }}
           placeholder={`${EXAMPLE_FOLDER}result.txt`}
         />
-      </label>
+        <FieldValidation field="output-path" message={visibleOutputError} />
+      </div>
       <div className="button-row compact">
         <button className="secondary" disabled={runStatus === "running"} onClick={onPickOutputFile}>
           {tr("button.pick_output")}
@@ -1571,12 +1629,14 @@ const InputSection = React.memo(function InputSection({
 
 type ProcessingSectionProps = {
   form: FormState;
+  validationErrors: ValidationErrors;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onFormChange: React.Dispatch<React.SetStateAction<FormState>>;
 };
 
 const ProcessingSection = React.memo(function ProcessingSection({
   form,
+  validationErrors,
   tr,
   onFormChange,
 }: ProcessingSectionProps) {
@@ -1612,7 +1672,7 @@ const ProcessingSection = React.memo(function ProcessingSection({
         </label>
       </div>
 
-      {form.mode === "disk" && (
+      {(form.mode === "disk" || (form.mode === "auto" && form.diskSettingsEdited)) && (
         <>
           <label className="field" title={tr("tooltip.processing.disk_alphabetical_mode")}>
             <span title={tr("tooltip.processing.disk_alphabetical_mode")}>
@@ -1621,12 +1681,14 @@ const ProcessingSection = React.memo(function ProcessingSection({
             <select
               title={tr("tooltip.processing.disk_alphabetical_mode")}
               value={form.diskAlphabeticalMode}
-              onChange={(e) =>
+              onChange={(e) => {
+                const diskAlphabeticalMode = e.target.value as FormState["diskAlphabeticalMode"];
                 onFormChange((f) => ({
                   ...f,
-                  diskAlphabeticalMode: e.target.value as FormState["diskAlphabeticalMode"],
-                }))
-              }
+                  diskAlphabeticalMode,
+                  diskSettingsEdited: true,
+                }));
+              }}
             >
               <option value="fast_bucket_local">{tr("option.disk_mode.fast_bucket_local")}</option>
               <option value="global_perfect">{tr("option.disk_mode.global_perfect")}</option>
@@ -1634,26 +1696,40 @@ const ProcessingSection = React.memo(function ProcessingSection({
           </label>
 
           <div className="row">
-            <label className="field" title={tr("tooltip.processing.disk_buckets")}>
-              <span title={tr("tooltip.processing.disk_buckets")}>{tr("field.disk_buckets")}</span>
+            <div className="field" title={tr("tooltip.processing.disk_buckets")}>
+              <label htmlFor="disk-buckets">{tr("field.disk_buckets")}</label>
               <input
+                id="disk-buckets"
+                {...validationProps("disk-buckets", validationErrors["disk-buckets"])}
                 title={tr("tooltip.processing.disk_buckets")}
                 type="number"
-                min={8}
-                value={form.diskBuckets}
-                onChange={(e) => onFormChange((f) => ({ ...f, diskBuckets: Number(e.target.value) }))}
+                min={MIN_DISK_BUCKETS}
+                max={MAX_DISK_BUCKETS}
+                value={form.diskBuckets ?? ""}
+                onChange={(e) => {
+                  const diskBuckets = numericInputValue(e.target);
+                  onFormChange((f) => ({ ...f, diskBuckets, diskSettingsEdited: true }));
+                }}
               />
-            </label>
-            <label className="field" title={tr("tooltip.processing.disk_run_bytes")}>
-              <span title={tr("tooltip.processing.disk_run_bytes")}>{tr("field.disk_run_bytes")}</span>
+              <FieldValidation field="disk-buckets" message={validationErrors["disk-buckets"]} />
+            </div>
+            <div className="field" title={tr("tooltip.processing.disk_run_bytes")}>
+              <label htmlFor="disk-run-bytes">{tr("field.disk_run_bytes")}</label>
               <input
+                id="disk-run-bytes"
+                {...validationProps("disk-run-bytes", validationErrors["disk-run-bytes"])}
                 title={tr("tooltip.processing.disk_run_bytes")}
                 type="number"
-                min={1_000_000}
-                value={form.diskRunBytes}
-                onChange={(e) => onFormChange((f) => ({ ...f, diskRunBytes: Number(e.target.value) }))}
+                min={MIN_DISK_RUN_BYTES}
+                max={Number.MAX_SAFE_INTEGER}
+                value={form.diskRunBytes ?? ""}
+                onChange={(e) => {
+                  const diskRunBytes = numericInputValue(e.target);
+                  onFormChange((f) => ({ ...f, diskRunBytes, diskSettingsEdited: true }));
+                }}
               />
-            </label>
+              <FieldValidation field="disk-run-bytes" message={validationErrors["disk-run-bytes"]} />
+            </div>
           </div>
         </>
       )}
@@ -1702,31 +1778,37 @@ const ProcessingSection = React.memo(function ProcessingSection({
           <span id="length-filter-label">{tr("field.word_length_filter")}</span>
           <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
             <input
+              id="length-minimum"
               type="number"
               aria-label={tr("field.word_length_min")}
-              aria-invalid={!isValidLengthRange(form.dropLengthMin, form.dropLengthMax)}
+              {...validationProps("length-minimum", validationErrors["length-minimum"])}
               min={1}
               max={10}
-              value={form.dropLengthMin}
-              onChange={(e) =>
-                onFormChange((f) => ({ ...f, dropLengthMin: Number(e.target.value) }))
-              }
+              value={form.dropLengthMin ?? ""}
+              onChange={(e) => {
+                const dropLengthMin = numericInputValue(e.target);
+                onFormChange((f) => ({ ...f, dropLengthMin }));
+              }}
               style={{ width: "5rem" }}
             />
             <span>–</span>
             <input
+              id="length-maximum"
               type="number"
               aria-label={tr("field.word_length_max")}
-              aria-invalid={!isValidLengthRange(form.dropLengthMin, form.dropLengthMax)}
+              {...validationProps("length-maximum", validationErrors["length-maximum"])}
               min={1}
               max={10}
-              value={form.dropLengthMax}
-              onChange={(e) =>
-                onFormChange((f) => ({ ...f, dropLengthMax: Number(e.target.value) }))
-              }
+              value={form.dropLengthMax ?? ""}
+              onChange={(e) => {
+                const dropLengthMax = numericInputValue(e.target);
+                onFormChange((f) => ({ ...f, dropLengthMax }));
+              }}
               style={{ width: "5rem" }}
             />
           </div>
+          <FieldValidation field="length-minimum" message={validationErrors["length-minimum"]} />
+          <FieldValidation field="length-maximum" message={validationErrors["length-maximum"]} />
         </div>
       )}
     </section>
@@ -1737,11 +1819,13 @@ const ProcessingSection = React.memo(function ProcessingSection({
 
 type OutputSectionProps = {
   form: FormState;
+  validationErrors: ValidationErrors;
   runStatus: RunStatus;
   activeJobId: number | null;
   appInfo: AppInfo | null;
   progress: ProgressSnapshot;
   canRun: boolean;
+  starting: boolean;
   canCancel: boolean;
   cancelRef: React.RefObject<HTMLButtonElement>;
   runFeedback: string;
@@ -1757,11 +1841,13 @@ type OutputSectionProps = {
 
 const OutputSection = React.memo(function OutputSection({
   form,
+  validationErrors,
   runStatus,
   activeJobId,
   appInfo,
   progress,
   canRun,
+  starting,
   canCancel,
   cancelRef,
   runFeedback,
@@ -1869,14 +1955,17 @@ const OutputSection = React.memo(function OutputSection({
   return (
     <section className="card output-card">
       <h2 id="output-title">{tr("section.output")}</h2>
-      <label className="field">
-        <span>{tr("field.separator")}</span>
+      <div className="field">
+        <label htmlFor="output-separator">{tr("field.separator")}</label>
         <input
+          id="output-separator"
+          {...validationProps("output-separator", validationErrors["output-separator"])}
           value={form.separator}
           onChange={(e) => onFormChange((f) => ({ ...f, separator: e.target.value }))}
           placeholder="\\n"
         />
-      </label>
+        <FieldValidation field="output-separator" message={validationErrors["output-separator"]} />
+      </div>
       <label className="field">
         <span>{tr("field.separator_presets")}</span>
         <div className="preset-row">
@@ -1920,13 +2009,29 @@ const OutputSection = React.memo(function OutputSection({
       </label>
 
       <div className="button-row">
-        <button className="primary" disabled={!canRun} onClick={onStartJob}>
-          {tr(runButtonKey(runStatus))}
+        <button className="primary" disabled={!canRun} aria-busy={starting}
+          aria-describedby={Object.keys(validationErrors).length > 0 ? "run-requirements" : undefined}
+          onClick={onStartJob}>
+          {tr(starting ? "message.starting" : runButtonKey(runStatus))}
         </button>
         <button className="danger" disabled={!canCancel} onClick={onCancelJob}>
           {tr("button.cancel")}
         </button>
       </div>
+      {Object.keys(validationErrors).length > 0 && (
+        <ul id="run-requirements" className="validation-feedback">
+          {Object.entries(validationErrors).map(([field, message]) => (
+            <li key={field}>
+              <a href={`#${field}`} onClick={(event) => {
+                event.preventDefault();
+                const control = document.getElementById(field);
+                if (control) control.focus();
+                else if (field === "input-paths") document.getElementById("input-review-toggle")?.click();
+              }}>{message}</a>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <details className="meta-accordion">
         <summary>{tr("meta.app")}</summary>
@@ -2560,8 +2665,11 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   const workPendingRef = React.useRef(false);
   const auxiliaryRequestRef = React.useRef<AuxiliaryRequest | null>(null);
   const outputPathRevision = React.useRef(0);
+  const outputPickerRequest = React.useRef(0);
   const checkerRevision = React.useRef(0);
+  const checkerPickerRequest = React.useRef(0);
   const checkerQueryRevision = React.useRef(0);
+  const checkerLoadingRef = React.useRef(false);
   const toolRevisions = React.useRef({ frequency: 0, fuzzy: 0, set: 0 });
   const updateHandleRef = React.useRef<Update | null>(null);
   const updateCheckingRef = React.useRef(false);
@@ -2585,7 +2693,12 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   const activeJobId = runStatus === "running" ? jobId : null;
 
   const parsedInputs = React.useMemo(() => parseInputs(form.inputsText), [form.inputsText]);
-  const validationErrors = React.useMemo(() => validateForm(form, parsedInputs.length, tr), [form, parsedInputs.length, tr]);
+  const validationNumberFormat = React.useMemo(() => new Intl.NumberFormat(locale), [locale]);
+  const validationErrors = React.useMemo(
+    () => validateForm(form, parsedInputs.length, tr, validationNumberFormat),
+    [form, parsedInputs.length, tr, validationNumberFormat],
+  );
+  const firstValidationError = Object.values(validationErrors)[0];
   const resolvedSeparator = React.useMemo(
     () => resolveSeparator(form.separator, form.rawSeparator),
     [form.separator, form.rawSeparator],
@@ -2616,7 +2729,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   const workUnavailable = workPending || isFocusMode || updateStatus === "downloading";
   const workUnavailableRef = React.useRef(workUnavailable);
   React.useLayoutEffect(() => { workUnavailableRef.current = workUnavailable; }, [workUnavailable]);
-  const canRun = !workUnavailable && validationErrors.length === 0;
+  const canRun = !workUnavailable && !firstValidationError;
   const currentCancel = cancelFeedback?.jobId === activeJobId ? cancelFeedback : null;
   const canCancel = activeJobId !== null && !currentCancel?.locked;
   const runFeedback = [awaitingSummary ? message : currentCancel?.message, telemetryFeedback].filter(Boolean).join(" ");
@@ -2887,6 +3000,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
     loadDefaultOutputPath();
     void invoke<RuntimeState>("get_runtime_state").then((state) => {
       if (!disposed && !startPendingRef.current && state.isRunning && state.activeJobId !== null) {
+        outputPickerRequest.current += 1;
         dispatch({ type: "sync_runtime", activeJobId: state.activeJobId });
       }
     }).catch(() => null).then(() => {
@@ -2944,15 +3058,16 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   // ── Event handlers ──────────────────────────────────────────────────────────
 
   const startJob = React.useCallback(async () => {
-    if (validationErrors.length > 0) {
+    if (firstValidationError) {
       dispatch({
         type: "set_message",
-        message: t(localeRef.current, "message.cannot_start", { detail: validationErrors[0] }),
+        message: t(localeRef.current, "message.cannot_start", { detail: firstValidationError }),
       });
       return;
     }
 
     if (!beginWork("start")) return;
+    outputPickerRequest.current += 1;
     startPendingRef.current = true;
     const starting = t(localeRef.current, "message.starting");
     dispatch({ type: "set_message", message: starting });
@@ -2970,9 +3085,9 @@ function App({ initialLocale }: { initialLocale: Locale }) {
       dropLengthMin: form.dropByLength ? form.dropLengthMin : null,
       dropLengthMax: form.dropByLength ? form.dropLengthMax : null,
       perFileStats: form.perFileStats,
-      diskBuckets: form.diskBuckets,
+      diskBuckets: form.mode === "ram" ? DEFAULT_FORM.diskBuckets : form.diskBuckets,
       diskAlphabeticalMode: form.diskAlphabeticalMode,
-      diskRunBytes: form.diskRunBytes,
+      diskRunBytes: form.mode === "ram" ? DEFAULT_FORM.diskRunBytes : form.diskRunBytes,
     };
 
     try {
@@ -3008,7 +3123,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
       finishWork();
       pollEvents();
     }
-  }, [beginWork, dispatch, dispatchEvent, finishWork, form, parsedInputs, pollEvents, validationErrors]);
+  }, [beginWork, dispatch, dispatchEvent, finishWork, firstValidationError, form, parsedInputs, pollEvents]);
 
   const cancelJob = React.useCallback(async () => {
     if (activeJobId === null || cancelingJobRef.current === activeJobId) return;
@@ -3103,16 +3218,21 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   }, [mergeInputs]);
 
   const pickOutputFile = React.useCallback(async () => {
+    if (startPendingRef.current) return;
+    const request = ++outputPickerRequest.current;
+    const revision = outputPathRevision.current;
+    const isCurrent = () => request === outputPickerRequest.current && revision === outputPathRevision.current;
     try {
       const selected = await save({
         defaultPath: form.outputPath.trim() || undefined,
         filters: [{ name: "CSV", extensions: ["csv"] }],
       });
-      if (!selected) {
+      if (!selected || !isCurrent()) {
         return;
       }
       changeOutputPath(selected);
     } catch (err) {
+      if (!isCurrent()) return;
       dispatch({
         type: "set_message",
         message: t(localeRef.current, "message.output_dialog_failed", { detail: commandErrorMessage(err) }),
@@ -3446,23 +3566,27 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   }, []);
 
   const pickCheckerFile = React.useCallback(async () => {
+    const request = ++checkerPickerRequest.current;
+    const revision = checkerRevision.current;
+    const isCurrent = () => request === checkerPickerRequest.current && revision === checkerRevision.current;
     try {
       const selected = await open({
         multiple: false,
         directory: false,
         filters: [{ name: "All supported", extensions: ["txt", "csv", "tsv", "log"] }],
       });
-      if (!selected) return;
+      if (!selected || !isCurrent()) return;
       const path = Array.isArray(selected) ? selected[0] : selected;
       if (path) changeCheckerPath(path);
     } catch (err) {
-      setCheckerMessage(commandErrorMessage(err));
+      if (isCurrent()) setCheckerMessage(commandErrorMessage(err));
     }
   }, [changeCheckerPath]);
 
   const loadWordlist = React.useCallback(async () => {
     const path = checkerPath.trim();
     if (!path || !beginWork()) return;
+    checkerLoadingRef.current = true;
     const revision = ++checkerRevision.current;
     checkerQueryRevision.current += 1;
     setLoadedCheckerPath(null);
@@ -3481,13 +3605,14 @@ function App({ initialLocale }: { initialLocale: Locale }) {
       setCheckerStatus(canceled ? "idle" : "error");
       setCheckerMessage(t(localeRef.current, canceled ? "message.canceled" : "checker.load_failed", { detail: commandErrorMessage(err) }));
     } finally {
+      checkerLoadingRef.current = false;
       finishWork();
     }
   }, [beginWork, checkerPath, finishWork, runAuxiliary]);
 
   const checkWord = React.useCallback(async () => {
     const word = checkerWord.trim();
-    if (!word || checkerStatus !== "ready" || checkerPath.trim() !== loadedCheckerPath) return;
+    if (checkerLoadingRef.current || !word || checkerStatus !== "ready" || checkerPath.trim() !== loadedCheckerPath) return;
     const query = ++checkerQueryRevision.current;
     setCheckerMessage("");
     try {
@@ -3855,6 +3980,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
             summaryStageRows={summaryStageRows}
             appInfo={appInfo}
             canRun={canRun}
+            starting={pendingOperation === "start"}
             workPending={workPending}
             tr={tr}
             onOpenOutput={openSummaryOutput}
@@ -3878,6 +4004,8 @@ function App({ initialLocale }: { initialLocale: Locale }) {
                 inputsText={form.inputsText}
                 paths={parsedInputs}
                 outputPath={form.outputPath}
+                inputsError={validationErrors["input-paths"]}
+                outputError={validationErrors["output-path"]}
                 runStatus={runStatus}
                 inputsDragActive={inputsDragActive}
                 dropZoneRef={dropZoneRef}
@@ -3891,6 +4019,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
               />
               <ProcessingSection
                 form={form}
+                validationErrors={validationErrors}
                 tr={tr}
                 onFormChange={setForm}
               />
@@ -3903,11 +4032,13 @@ function App({ initialLocale }: { initialLocale: Locale }) {
             >
               <OutputSection
                 form={form}
+                validationErrors={validationErrors}
                 runStatus={runStatus}
                 activeJobId={activeJobId}
                 appInfo={appInfo}
                 progress={progress}
                 canRun={canRun}
+                starting={pendingOperation === "start"}
                 canCancel={canCancel}
                 cancelRef={cancelExactRef}
                 runFeedback={runFeedback}
@@ -4007,7 +4138,6 @@ function App({ initialLocale }: { initialLocale: Locale }) {
           <div className={`telemetry-dock ${isFocusMode ? "telemetry-dock-active" : ""}`}>
             <TelemetryFooter
               progress={progress}
-              validationErrors={validationErrors}
               runStatus={runStatus}
               message={telemetryFeedback || message}
               isFocusMode={isFocusMode}

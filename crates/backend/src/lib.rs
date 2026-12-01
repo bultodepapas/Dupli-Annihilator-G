@@ -7,7 +7,7 @@ use dedupe_core::{
 };
 use dedupe_job_runner::{JobError, JobEvent, JobId, JobManager};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,12 +27,27 @@ enum InputError {
 
 fn collect_compatible_files(
     root: &Path,
+    directory_has_inputs: &mut HashMap<PathBuf, bool>,
     is_canceled: &impl Fn() -> bool,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let mut dirs = vec![root.to_path_buf()];
+    mut accept_file: impl FnMut(PathBuf) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let root_key = fs::canonicalize(root)
+        .with_context(|| format!("cannot resolve input path: {}", root.display()))?;
+    if let Some(&has_inputs) = directory_has_inputs.get(&root_key) {
+        return Ok(has_inputs);
+    }
+
+    let mut dirs = vec![(root.to_path_buf(), root_key.clone())];
+    let mut visited = Vec::new();
     let mut found = Vec::new();
-    while let Some(dir) = dirs.pop() {
+    while let Some((dir, key)) = dirs.pop() {
         check_discovery_canceled(is_canceled)?;
+        let directory_index = visited.len();
+        visited.push(key.clone());
+        if directory_has_inputs.contains_key(&key) {
+            continue;
+        }
+        directory_has_inputs.insert(key.clone(), false);
         for entry in fs::read_dir(&dir)
             .with_context(|| format!("cannot read directory: {}", dir.display()))?
         {
@@ -44,7 +59,7 @@ fn collect_compatible_files(
                 .file_type()
                 .with_context(|| format!("cannot stat: {}", path.display()))?;
             if file_type.is_dir() {
-                dirs.push(path);
+                dirs.push((path, key.join(entry.file_name())));
             } else if file_type.is_file()
                 && path
                     .extension()
@@ -55,12 +70,29 @@ fn collect_compatible_files(
                             .any(|supported| supported.eq_ignore_ascii_case(ext))
                     })
             {
-                found.push(path);
+                found.push((path, directory_index));
             }
         }
     }
-    found.sort_unstable();
-    Ok(found)
+    found.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (path, directory_index) in found {
+        check_discovery_canceled(is_canceled)?;
+        if accept_file(path)? {
+            *directory_has_inputs
+                .get_mut(&visited[directory_index])
+                .expect("scanned directory is missing") = true;
+        }
+    }
+
+    // A skipped subtree can still make its parent a valid input folder.
+    for key in visited.into_iter().rev() {
+        if key != root_key && directory_has_inputs[&key] {
+            if let Some(parent) = key.parent().and_then(|parent| directory_has_inputs.get_mut(parent)) {
+                *parent = true;
+            }
+        }
+    }
+    Ok(directory_has_inputs[&root_key])
 }
 
 fn expand_paths(
@@ -75,6 +107,7 @@ fn expand_paths(
         None => Ok(false),
     };
     let mut seen = HashSet::new();
+    let mut directory_has_inputs = HashMap::new();
     let mut inputs = Vec::new();
     let mut add_input = |path: PathBuf| -> anyhow::Result<()> {
         let resolved = fs::canonicalize(&path)
@@ -95,15 +128,19 @@ fn expand_paths(
             }
             add_input(path)?;
         } else if metadata.is_dir() {
-            let mut found_input = false;
-            for input in collect_compatible_files(&path, is_canceled)? {
-                check_discovery_canceled(is_canceled)?;
-                if !matches_output(&input)? {
-                    found_input = true;
+            let has_inputs = collect_compatible_files(
+                &path,
+                &mut directory_has_inputs,
+                is_canceled,
+                |input| {
+                    if matches_output(&input)? {
+                        return Ok(false);
+                    }
                     add_input(input)?;
-                }
-            }
-            if !found_input {
+                    Ok(true)
+                },
+            )?;
+            if !has_inputs {
                 return Err(InputError::NoCompatibleFiles(path).into());
             }
         } else {

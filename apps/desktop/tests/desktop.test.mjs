@@ -155,6 +155,7 @@ test("a slow start admits one run, and stale events cannot end its successor", a
   run.click();
   run.click();
   await until(() => app.sent("start_job").length === 1, "only one start sent while awaiting IPC");
+  await until(() => run.textContent === "Starting job..." && run.disabled && run.getAttribute("aria-busy") === "true", "pending admission is visible");
   start.resolve({ jobId: 1 });
   await until(() => app.query(".app-running") && !app.button("CANCEL").disabled, "first job has Cancel");
   await app.completeExact(1);
@@ -260,6 +261,81 @@ test("length filter exposes separate bounds and blocks invalid input before IPC"
   assert.equal(app.sent("start_job").length, 0);
   app.enter(maximum, "10");
   await until(() => minimum.getAttribute("aria-invalid") === "false" && !app.button("RUN").disabled, "valid range enables Run");
+});
+
+test("Run lists missing requirements and links to fields with associated errors", async (t) => {
+  const app = await mount(t);
+  assert.equal(app.button("RUN").disabled, true);
+  assert.equal(app.inputs().getAttribute("aria-invalid"), "false");
+  assert.equal(app.query(".telemetry .errors"), null, "blank initial configuration is not a telemetry error");
+  const inputsLink = app.query('.output-card a[href="#input-paths"]');
+  assert.ok(inputsLink, "Run identifies missing inputs before an attempt");
+  inputsLink.focus();
+  inputsLink.click();
+  assert.equal(app.window.document.activeElement, app.inputs());
+
+  app.enter(app.inputs(), "/tmp/source.txt");
+  app.enter(app.output, "");
+  const separator = app.query(".output-card input");
+  app.enter(separator, "");
+  const separatorLink = await until(() => app.query('.output-card a[href="#output-separator"]'), "Run identifies the empty separator");
+  for (const field of [app.output, separator]) {
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+    const description = app.window.document.getElementById(field.getAttribute("aria-describedby"));
+    assert.ok(description?.textContent, "invalid field points to its visible correction");
+  }
+  separatorLink.click();
+  assert.equal(app.window.document.activeElement, separator);
+  app.button("RUN").click();
+  assert.equal(app.sent("start_job").length, 0);
+
+  app.enter(app.output, "/tmp/result.txt");
+  app.enter(separator, " ");
+  await until(() => !app.button("RUN").disabled, "a literal space separator is valid");
+  assert.equal(app.query(".validation-feedback"), null);
+});
+
+test("disk limits follow Rust, and Auto preserves editable disk tuning", async (t) => {
+  const app = await mount(t, { start_job: () => ({ jobId: 1 }) }, { savedLocale: "es" });
+  app.enter(app.inputs(), "/tmp/source.txt");
+  const processing = app.query(".workspace-main > section:nth-child(2)");
+  const [mode] = processing.querySelectorAll("select");
+  app.enter(mode, "disk");
+  const buckets = await until(() => processing.querySelector('input[type="number"]'), "Disk exposes the tuning controls");
+  const bytes = processing.querySelectorAll('input[type="number"]')[1];
+  const diskOrdering = processing.querySelectorAll("select")[2];
+  const run = app.query(".output-card .primary");
+
+  app.enter(buckets, "4097");
+  await until(() => run.disabled, "a bucket count greater than Rust's maximum cannot start");
+  const error = app.window.document.getElementById(buckets.getAttribute("aria-describedby"));
+  assert.match(error?.textContent ?? "", /enteros.*8.*4[.\s]?096/u, "the correction is localized in Spanish");
+  assert.equal(buckets.max, "4096");
+  app.enter(buckets, "");
+  assert.equal(buckets.value, "", "a cleared number is not replaced with zero");
+  app.enter(mode, "auto");
+  await until(() => app.query('.output-card a[href="#disk-buckets"]'), "Auto still validates and exposes edited disk settings");
+  app.query('.output-card a[href="#disk-buckets"]').click();
+  const autoBuckets = app.query("#disk-buckets");
+  assert.equal(app.window.document.activeElement, autoBuckets);
+  assert.equal(run.disabled, true);
+  app.enter(autoBuckets, "4096");
+  app.enter(bytes, "1000000.5");
+  await until(() => app.query('.output-card a[href="#disk-run-bytes"]'), "byte count must be an integer");
+  app.enter(bytes, "9007199254740992");
+  assert.equal(run.disabled, true, "unsafe integer cannot be transported in JSON");
+  app.enter(bytes, "1000000");
+  app.enter(diskOrdering, "global_perfect");
+  await until(() => !run.disabled, "inclusive Rust boundaries allow the run");
+  run.click();
+  const [{ req: { config } }] = await until(() => {
+    const requests = app.sent("start_job");
+    return requests.length && requests;
+  }, "Auto reaches native start with the corrected tuning");
+  assert.equal(config.mode, "auto");
+  assert.equal(config.diskBuckets, 4096);
+  assert.equal(config.diskRunBytes, 1_000_000);
+  assert.equal(config.diskAlphabeticalMode, "global_perfect");
 });
 
 test("polling drains immediately at startup, then keeps one timed wait until the report", async (t) => {
@@ -927,4 +1003,90 @@ test("an old picker response cannot change a running tool's newer request", asyn
   result.resolve({ tokensSeen: 3, exactUnique: 2, clustersFound: 1, elapsedMs: 2, outputPath: "/tmp/newer.csv" });
   await until(() => fuzzy.querySelector(".fuzzy-result-line"), "newer request completed");
   assert.equal(output.value, "/tmp/newer.csv");
+});
+
+test("an old exact output dialog cannot overwrite a typed destination or an admitted job", async (t) => {
+  const first = deferred();
+  const admitted = deferred();
+  const resetting = deferred();
+  const selections = [first.promise, admitted.promise, resetting.promise];
+  let job = 0;
+  const app = await mount(t, {
+    "plugin:dialog|save": () => selections.shift(),
+    start_job: () => ({ jobId: ++job }),
+  });
+  const output = () => app.query(".drop-zone").closest(".card").querySelector("input");
+  const pick = () => app.button("PICK OUTPUT", output().closest("section")).click();
+
+  pick();
+  app.enter(output(), "/tmp/typed.csv");
+  first.resolve("/tmp/stale-first.csv");
+  await delay(30);
+  assert.equal(output().value, "/tmp/typed.csv");
+
+  pick();
+  await app.startExact();
+  admitted.resolve("/tmp/stale-admitted.csv");
+  await delay(30);
+  assert.equal(app.query(".output-focus-path").textContent, "/tmp/typed.csv");
+  await app.completeExact(1);
+  app.button("CLOSE REPORT").click();
+  await until(() => app.inputs(), "workspace returns");
+
+  pick();
+  await app.startExact();
+  await app.completeExact(2);
+  app.button("RESET").click();
+  await until(() => app.inputs() && output().value === defaultPath, "reset restores the default destination");
+  resetting.resolve("/tmp/stale-after-reset.csv");
+  await delay(30);
+  assert.equal(output().value, defaultPath);
+});
+
+test("canceling an exact output dialog lets the pending default destination apply", async (t) => {
+  const defaultLookup = deferred();
+  const dialog = deferred();
+  let startingWindow;
+  const mounted = mount(t, {
+    default_output_path: () => defaultLookup.promise,
+    "plugin:dialog|save": () => dialog.promise,
+  }, { beforeStart: (window) => { startingWindow = window; } });
+
+  const pick = await until(() => [...startingWindow.document.querySelectorAll(".workspace-main button")]
+    .find((button) => button.textContent.trim() === "PICK OUTPUT"), "exact picker mounted before default lookup");
+  pick.click();
+  dialog.resolve(null);
+  defaultLookup.resolve(defaultPath);
+  const app = await mounted;
+  assert.equal(app.output.value, defaultPath);
+});
+
+test("an old checker dialog and query cannot replace the newer loaded list", async (t) => {
+  const oldDialog = deferred();
+  const oldQuery = deferred();
+  const app = await mount(t, {
+    "plugin:dialog|open": () => oldDialog.promise,
+    load_wordlist_for_checker: ({ path }) => ({ wordCount: path.includes("newer") ? 2 : 1 }),
+    check_word: () => oldQuery.promise,
+  });
+  const path = app.query('input[placeholder="Path to wordlist file..."]');
+  const checker = path.closest("section");
+  app.enter(path, "/tmp/initial.txt");
+  app.button("LOAD", checker).click();
+  await until(() => app.button("CHECK", checker), "first list loaded");
+
+  app.button("PICK FILE", checker).click();
+  app.enter(app.query('input[placeholder="Enter a word to check..."]'), "alpha");
+  app.button("CHECK", checker).click();
+  await until(() => app.sent("check_word").length === 1, "old query is pending");
+
+  app.enter(path, "/tmp/newer.txt");
+  app.button("LOAD", checker).click();
+  await until(() => app.button("CHECK", checker) && checker.textContent.includes("2 words"), "newer list loaded");
+  oldDialog.resolve("/tmp/stale-dictionary.txt");
+  oldQuery.resolve({ found: true, wordCount: 1 });
+  await delay(30);
+  assert.equal(path.value, "/tmp/newer.txt");
+  assert.equal(checker.querySelector(".checker-found"), null);
+  assert.ok(app.button("CHECK", checker));
 });

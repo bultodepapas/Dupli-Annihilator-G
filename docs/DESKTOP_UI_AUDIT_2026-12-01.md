@@ -2,6 +2,8 @@
 
 **December 1, 2026.** The shipping interface is a React dashboard embedded in Tauri's WKWebView. On the built-in Retina display, AppKit reported a 1440 × 900 point desktop, a 1440 × 870 point usable frame and a **1440 × 838 point web view**. The original layout left 409 points for the running job. On the revised screen, the job has 843 points in native Accessibility measurements, telemetry sits beside it and Cancel receives keyboard focus. A real job produced the expected output and a second job canceled without creating its destination.
 
+The second pass covers file selection, stale tool results, language loading and the time between a native job event and its appearance in the window. [Follow-up measurements](#follow-up-on-file-selection-and-job-feedback)
+
 **Before** · Native window during disk partitioning
 
 ![Before the fix, a blurred workspace consumes most of the window and the phase title collides with the destination panel.](assets/desktop-ui-audit/running-before.webp)
@@ -76,3 +78,50 @@ npm test
 npm run test:layout
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
+
+## Follow-up on file selection and job feedback
+
+This pass compares the changes against `4dd6349`, which already contains the first round of layout and accessibility fixes. It uses the same Mac and 1440 × 838 point web view.
+
+![Spanish setup on the Mac-sized viewport. The input review lists four full paths, including three files with the same basename, and the second Remove button has keyboard focus.](assets/desktop-ui-audit/input-review.webp)
+
+| Priority | Reproduction and impact | Implemented change and evidence |
+| --- | --- | --- |
+| P1 | Run frequency analysis, then change Top N. The old table stayed visible under the new setting. Fuzzy and set operations similarly retained success statistics after editing files, destinations or options. A delayed save dialog also replaced a newer typed destination. | Results now belong to the configuration that produced them. Editing one tool retires its result and preserves results in other panels. Outdated dialog and operation replies are ignored. Fuzzy and set operations announce success once. The regression tests reproduced stale results and an overwritten destination before the fix. [Tool interaction tests](../apps/desktop/tests/desktop.test.mjs) |
+| P1 | The exact job's Save dialog could overwrite a newer typed destination after the job had started. Word Checker also accepted a late file selection from before a dictionary reload. | The exact job retains the destination admitted by Rust. Reset invalidates outstanding selections. Canceling a picker still lets a pending default destination resolve. Word Checker discards obsolete selections and queries across dictionary reloads. Deferred-dialog tests reproduced both failures and now verify the displayed paths and dictionary results. [Dialog regression tests](../apps/desktop/tests/desktop.test.mjs) |
+| P2 | The 300 ms active polling interval could leave a phase change, cancellation or completed report waiting in the native queue. Simply reducing the interval would increase calls throughout a run. | The bridge can wait up to 500 ms and wake when a job event arrives. Consecutive progress snapshots for one job can be grouped for up to 300 ms. Phases, job boundaries and reports retain their order. A pending Run shows “Starting job...” until admission completes. Tests exercise fast empty replies, retry after IPC failure, restart with an outstanding wait and a report arriving separately from its terminal event. [Native implementation](../apps/desktop/src-tauri/src/main.rs) · [Native tests](../apps/desktop/src-tauri/src/tests.rs) |
+| P2 | The English entry point contained all ten language dictionaries. It required 376,419 bytes of JavaScript before rendering the form. | English and the language names stay in the entry point. WKWebView loads the selected dictionary from an installed file. Tests cover the first render in a saved RTL language, rapid changes, missing translations and a missing language file. Native testing switched to Spanish, switched to French and restored French on relaunch. [Language loading](../apps/desktop/src/i18n.ts) · [Startup tests](../apps/desktop/tests/desktop.test.mjs) |
+| P2 | With 5,000 input paths and a visible 100-row frequency table, changing the output separator 20 times caused 2,000 redundant number-formatting calls in that table. The input list was also parsed twice during validation. | Component props and callbacks now stay stable across unrelated edits, and validation reuses the parsed list. In five fresh Chromium contexts per build, calls fell from 2,000 to zero on every trial. Median cumulative time from dispatch through forced layout for the 20 edits fell from 27.0 to 12.6 ms. This measures browser work during the edits. [Dashboard](../apps/desktop/src/main.tsx) |
+| P2 | Removing a particular input required locating and editing a line in a multiline field. Long paths and repeated basenames made it easy to change the wrong entry. | **Review** displays full paths, 100 per page. A remove action targets one occurrence, clearing disables Run when the list becomes empty, and Undo restores the exact prior text. The raw editor still accepts pasted lines. Tests verify keyboard focus, page boundaries, duplicate paths and the list sent to Rust. Six browser viewports cover the new controls, including Spanish and Arabic RTL. [Interaction assertions](../apps/desktop/tests/desktop.test.mjs) · [Layout assertions](../apps/desktop/tests/layout.test.mjs) |
+
+### Native timings
+
+Four interleaved pairs of debug builds used temporary files, real Tauri commands and macOS Accessibility observations at approximately 25 ms intervals. The small job processed two typed paths containing six tokens. The cancellation job used a 288,000,000-byte disk fixture. All eight runs produced the expected 22 bytes on success and left the canceled destination absent.
+
+| Median observation on this Mac | `4dd6349` | Follow-up |
+| --- | ---: | ---: |
+| Run to small-job report and correct output | 403.5 ms | 122.3 ms |
+| Run to visible disk partitioning phase | 338.8 ms | 85.1 ms |
+| Cancel to canceled report | 133.0 ms | 41.4 ms |
+| Run to visible running state and Cancel | 25.0 ms | 55.8 ms |
+| Within-run p95 for Accessibility queries during processing | 2.62 ms | 2.49 ms |
+| Within-run p95 for Accessibility queries while idle | 2.15 ms | 3.47 ms |
+
+The initial Cancel control appeared later in this sample. Its four follow-up observations ranged from 21.5 to 211.7 ms. A Release build was compiling concurrently during part of the comparison. The timings include engine execution, WebKit layout, OS scheduling and the observer.
+
+A separate seven-run Chromium experiment isolated event delivery with simulated IPC and a 100 Hz progress producer. Median enqueue-to-DOM time fell from 134.9 to 0.9 ms for a phase, 136.5 to 0.7 ms for the terminal state and 216.1 to 11.2 ms for the report. Both versions rendered three progress updates. Median total IPC calls from admission rose from five to six. The existing batched command also supports clients that need every event. [Event contract tests](../apps/desktop/src-tauri/src/tests.rs)
+
+### Packaged app and checks
+
+| Built JavaScript, excluding source maps | Before | Follow-up |
+| --- | ---: | ---: |
+| Default English startup | 376,419 B | 254,939 B |
+| Startup with Spanish selected | 376,419 B | 268,671 B |
+| English startup, measured with gzip | 95,167 B | 75,649 B |
+| All JavaScript files combined, across ten languages | 376,419 B | 387,049 B |
+
+Default startup reads 32.3% less JavaScript. The complete set of shipped scripts grew by 10,630 bytes. An installed Spanish-language app reads the entry point and one additional local file. These figures describe production assets and do not estimate time to launch.
+
+The production build passed TypeScript checks. All 30 UI/IPC tests, six rendered viewport cases, eight native bridge tests, 146 Rust workspace tests and three release-tool tests passed. In the new input review, axe-core 4.10.3 found zero WCAG 2/2.1 A or AA violations at 1440 × 838 and 390 × 700 in Spanish and 768 × 700 in Arabic. The document and the path list fit horizontally in all three cases. Native VoiceOver speech, physical touch and non-Mac webviews have separate coverage needs.
+
+The final arm64 Release bundle is 18.70 MiB and passes strict ad hoc code-signature verification. Its executable SHA-256 is `7ffa5280f39dbd5c71e6a07bf89a1eb7a5a76acdf1a5648b72ff5ec70f9ece1c`. An isolated copy in WKWebView processed the two source paths into the expected 22 bytes, focused Cancel during partitioning of the 288 MB fixture and reached the cancellation report with the destination absent. Removing a file and choosing Undo restored the exact two input lines. Switching to Spanish and French worked, and a fresh process reopened in French. This local build has an ad hoc signature and has not been notarized for distribution.

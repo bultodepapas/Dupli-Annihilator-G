@@ -4,7 +4,7 @@ This folder contains the desktop application for `Dupli-Annihilator-G`.
 
 ## User Flow (What happens in the app)
 
-1. Add input files (picker or drag and drop).
+1. Add input paths with the picker, by dropping files or by pasting one path per line. Choose **Review** to remove a path or clear the selection. **Undo** restores the previous selection.
 2. Choose processing mode and ordering.
 3. Set output file path and separator.
 4. Run the job and watch telemetry.
@@ -30,6 +30,7 @@ This folder contains the desktop application for `Dupli-Annihilator-G`.
   - action states (`RUN`, `RUN AGAIN`, `RETRY`, `CANCEL`)
   - cancel an active wordlist load, frequency analysis, set operation, or fuzzy cluster before it publishes results
   - progress and metrics (files, tokens, unique, duplicates, throughput, elapsed, ETA)
+  - an active job wakes the dashboard when its phase changes or its report arrives. Consecutive progress samples can share one screen update.
   - terminal `MISSION REPORT` screen with:
     - key results (`unique`, `duplicates`, `reduction`, output details)
     - diagnostics (`warnings`, stage timeline, mode/order context)
@@ -52,6 +53,7 @@ Current UI locales:
 Implementation notes:
 - UI text is key-based (`apps/desktop/src/i18n.ts`, `apps/desktop/src/locales/`), not hardcoded.
 - Selected locale is persisted in local storage key `dupli.locale`.
+- English ships in the main JavaScript file. Each other language loads from its own bundled file, including when the app starts in a saved language.
 
 ## Internal Architecture
 
