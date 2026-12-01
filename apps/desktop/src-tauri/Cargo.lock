@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "dedupe_backend"
-version = "2.9.11"
+version = "2.9.12"
 dependencies = [
  "anyhow",
  "dedupe_core",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "dedupe_core"
-version = "2.9.11"
+version = "2.9.12"
 dependencies = [
  "ahash",
  "anyhow",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "dedupe_desktop_tauri"
-version = "2.9.11"
+version = "2.9.12"
 dependencies = [
  "dedupe_backend",
  "open",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "dedupe_job_runner"
-version = "2.9.11"
+version = "2.9.12"
 dependencies = [
  "anyhow",
  "chrono",
