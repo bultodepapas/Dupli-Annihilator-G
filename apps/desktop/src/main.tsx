@@ -282,7 +282,6 @@ type JobAction =
   | { type: "event_summary"; jobId: number; summary: RunSummary; message: string }
   | { type: "summary_wait_expired"; jobId: number }
   | { type: "set_message"; message: string }
-  | { type: "reset_summary" }
   | { type: "reset_job"; message: string }
   | { type: "sync_runtime"; activeJobId: number };
 
@@ -348,8 +347,6 @@ function jobReducer(state: JobState, action: JobAction): JobState {
       return { ...state, awaitingSummary: false };
     case "set_message":
       return { ...state, message: action.message };
-    case "reset_summary":
-      return { ...state, lastSummary: null };
     case "reset_job":
       return { ...INITIAL_JOB_STATE, message: action.message };
     case "sync_runtime":
@@ -554,6 +551,10 @@ function formatElapsed(elapsedMs: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${tenths}`;
 }
 
+function formatReportDuration(ms: number): string {
+  return ms < 1000 ? `${formatInt(ms)} ms` : formatElapsed(ms);
+}
+
 function computeProgressPercent(progress: ProgressSnapshot, runStatus: RunStatus): number | null {
   if (runStatus === "done") return 100;
   if (progress.progressPpm !== null) return Math.min(99, progress.progressPpm / 10_000);
@@ -713,15 +714,6 @@ function prettyMode(summary: RunSummary): string {
   return summary.mode.toUpperCase();
 }
 
-function buildSummaryBadge(summary: RunSummary): { text: string; cls: string } {
-  if (summary.status === "error") {
-    return { text: "ERROR", cls: "summary-badge-error" };
-  }
-  if (summary.status === "canceled" || summary.warnings.length > 0) {
-    return { text: "WARNING", cls: "summary-badge-warning" };
-  }
-  return { text: "SUCCESS", cls: "summary-badge-success" };
-}
 
 type ValidationField = "input-paths" | "output-path" | "disk-buckets" | "disk-run-bytes" |
   "length-minimum" | "length-maximum" | "output-separator";
@@ -757,8 +749,8 @@ function validateForm(
     const { dropLengthMin: min, dropLengthMax: max } = form;
     const validMin = integerInRange(min, 1, 10);
     const validMax = integerInRange(max, 1, 10);
-    if (!validMin) errors["length-minimum"] = tr("validation.word_length_bound");
-    if (!validMax) errors["length-maximum"] = tr("validation.word_length_bound");
+    if (!validMin) errors["length-minimum"] = tr("validation.word_length_min");
+    if (!validMax) errors["length-maximum"] = tr("validation.word_length_max");
     if (validMin && validMax && min > max) {
       errors["length-minimum"] = tr("validation.word_length_range");
     }
@@ -967,7 +959,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
           {tr("metric.current_input")}: <bdi dir="ltr">{progress.currentInputPath}</bdi>
         </p>
       ) : null}
-      <p className="message" role="status">{message}</p>
+      <p className="message" role="status" hidden={!message}>{message}</p>
     </footer>
   );
 });
@@ -986,6 +978,7 @@ type HeaderProps = {
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onLocaleChange: (locale: Locale) => void;
   onCheckForUpdates: () => void;
+  onReopenReport?: () => void;
 };
 
 const Header = React.memo(function Header({
@@ -1000,6 +993,7 @@ const Header = React.memo(function Header({
   tr,
   onLocaleChange,
   onCheckForUpdates,
+  onReopenReport,
 }: HeaderProps) {
   return (
     <header className={`topbar ${isFocusMode ? "topbar-focus" : ""}`}>
@@ -1008,6 +1002,7 @@ const Header = React.memo(function Header({
         <p className="subtitle" role="status">{updateMessage || tr("app.subtitle")}</p>
       </div>
       <div className="topbar-actions">
+        {onReopenReport && <button type="button" className="secondary last-report-button" onClick={onReopenReport}>{tr("button.last_report")}</button>}
         <button
           className="secondary topbar-btn"
           type="button"
@@ -1191,7 +1186,7 @@ type SummaryScreenProps = {
   summary: RunSummary;
   titleRef: React.RefObject<HTMLHeadingElement>;
   message: string;
-  summaryBadge: { text: string; cls: string };
+  matchesSettings: boolean;
   summaryTopStages: Array<[string, number]>;
   summaryStageRows: Array<[string, number]>;
   appInfo: AppInfo | null;
@@ -1212,7 +1207,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
   summary,
   titleRef,
   message,
-  summaryBadge,
+  matchesSettings,
   summaryTopStages,
   summaryStageRows,
   appInfo,
@@ -1237,14 +1232,16 @@ const SummaryScreen = React.memo(function SummaryScreen({
   };
   const orderingKey = orderingLabels[summary.orderingEffective];
   const displayOrdering = orderingKey ? tr(orderingKey) : humanizeStage(summary.orderingEffective);
+  const completed = summary.status === "success";
   const reductionBarWidth = `${Math.min(100, Math.max(0, summary.reductionPct))}%`;
 
   return (
     <section className="summary-shell">
       <header className="card summary-header">
         <div>
-          <h2 className="summary-kicker">{tr("summary.mission_report")}</h2>
-          <h3 id="summary-title" ref={titleRef} tabIndex={-1}>{tr(summaryTitleKey(summary.status))}</h3>
+          <h2 id="summary-title" ref={titleRef} tabIndex={-1} aria-describedby={completed ? undefined : "report-outcome-detail"}>
+            {tr(summaryTitleKey(summary.status))}
+          </h2>
           <p className="subtitle">
             {tr("summary.subline", {
               jobId: summary.jobId,
@@ -1254,13 +1251,27 @@ const SummaryScreen = React.memo(function SummaryScreen({
             })}
           </p>
         </div>
-        <div className={`summary-badge ${summaryBadge.cls}`}>{summaryBadge.text}</div>
+
+        {completed && summary.warnings.length > 0 && (
+          <button type="button" className="secondary report-warning-link"
+            onClick={() => document.getElementById("report-warnings")?.focus()}>
+            {tr("summary.warnings_count", { count: formatInt(summary.warnings.length) })}
+          </button>
+        )}
       </header>
 
       <div className="summary-body" role="region" aria-labelledby="summary-title" tabIndex={0}>
-        <div className="summary-grid">
-          {/* Card 1: Key Results */}
-          <section className="card summary-card">
+        {!completed && (
+          <section className={`card report-outcome report-outcome-${summary.status}`}>
+            <div>
+              <h3>{tr("summary.unpublished")}</h3>
+              <p id="report-outcome-detail" dir="auto">{summary.errorMessage || tr(summary.status === "canceled" ? "message.canceled" : "fallback.unknown_error")}</p>
+            </div>
+            <button type="button" className="primary" disabled={workPending} onClick={onClose}>{tr("button.edit_settings")}</button>
+          </section>
+        )}
+        <div className={completed ? "summary-grid" : "summary-grid summary-interrupted"}>
+          {completed && <section className="card summary-card">
             <h3>{tr("summary.section.key_results")}</h3>
             <div className="summary-hero-value">{formatInt(summary.uniqueTokens)}</div>
             <div className="summary-hero-label">{tr("summary.metric.unique_output")}</div>
@@ -1288,7 +1299,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
                 <div className="bar" style={{ width: reductionBarWidth }} />
               </div>
             </div>
-          </section>
+          </section>}
 
           {/* Card 2: Output + Performance */}
           <section className="card summary-card">
@@ -1296,8 +1307,10 @@ const SummaryScreen = React.memo(function SummaryScreen({
             <div className="summary-meta-grid">
               <div>{tr("summary.metric.output_path")}</div>
               <code dir="ltr">{summary.outputPath || "-"}</code>
-              <div>{tr("summary.metric.output_bytes")}</div>
-              <div>{formatBytes(summary.outputBytes)}</div>
+              {completed && <>
+                <div>{tr("summary.metric.output_bytes")}</div>
+                <div>{formatBytes(summary.outputBytes)}</div>
+              </>}
               <div>{tr("summary.metric.separator")}</div>
               <div>
                 <code>{summary.outputSeparatorRaw || "-"}</code> ({summary.outputSeparatorPreview || "-"})
@@ -1307,7 +1320,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
             <h4 style={{ marginTop: "10px" }}>{tr("summary.section.performance")}</h4>
             <div className="summary-meta-grid">
               <div>{tr("summary.metric.elapsed")}</div>
-              <div>{formatElapsed(summary.elapsedMs)}</div>
+              <div>{formatReportDuration(summary.elapsedMs)}</div>
               <div>{tr("summary.metric.avg_tps")}</div>
               <div>{formatInt(summary.avgThroughputTps)}</div>
               <div>{tr("summary.metric.peak_tps")}</div>
@@ -1347,7 +1360,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
                   {summaryTopStages.map(([stage, duration]) => (
                     <div key={stage} className="summary-stage-row summary-stage-top">
                       <span>{formatStageLabel(stage, tr)}</span>
-                      <strong>{formatElapsed(duration)}</strong>
+                      <strong>{formatReportDuration(duration)}</strong>
                     </div>
                   ))}
                 </div>
@@ -1359,32 +1372,28 @@ const SummaryScreen = React.memo(function SummaryScreen({
                   {summaryStageRows.slice(3).map(([stage, duration]) => (
                     <div key={stage} className="summary-stage-row">
                       <span>{formatStageLabel(stage, tr)}</span>
-                      <span>{formatElapsed(duration)}</span>
+                      <span>{formatReportDuration(duration)}</span>
                     </div>
                   ))}
                 </div>
               ) : null}
             </details>
 
-            <h4 style={{ marginTop: "10px" }}>{tr("summary.section.diagnostics")}</h4>
-            {summary.warnings.length > 0 ? (
-              <div className="warnings">
-                {summary.warnings.map((warning) => (
-                  <div key={warning}>{warning}</div>
-                ))}
-              </div>
+            <h4 id="report-warnings" tabIndex={-1}>{tr("summary.section.diagnostics")}</h4>
+            {summary.warnings.length ? (
+              <PagedRows rows={summary.warnings} tr={tr} headingId="report-warnings" scrollClassName="report-warnings"
+                render={(rows, first) => (
+                  <ul className="warnings report-warning-list">
+                    {rows.map((warning, i) => <li key={first + i} dir="auto">{warning}</li>)}
+                  </ul>
+                )} />
             ) : (
-              <div className="summary-empty">{tr("summary.no_warnings")}</div>
+              <p className="summary-empty">{tr("summary.no_warnings")}</p>
             )}
-            {summary.errorMessage ? (
-              <div className="errors">
-                <div>{summary.errorMessage}</div>
-              </div>
-            ) : null}
           </section>
         </div>
 
-        {(summary.perFile !== undefined) && (
+        {(completed || !!summary.perFile?.length) && (
           <section className="card summary-card">
             <h3 id="per-file-results-title">{tr("summary.section.per_file")}</h3>
             {summary.perFile && summary.perFile.length > 0 ? (
@@ -1405,7 +1414,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
                   </thead>
                   <tbody>
                     {pageRows.map((f, index) => (
-                      <tr key={f.path} style={{ borderTop: "1px solid rgba(255,255,255,0.07)" }}>
+                      <tr key={start + index} style={{ borderTop: "1px solid rgba(255,255,255,0.07)" }}>
                         <td style={{ textAlign: "end", padding: "0.3rem 0.5rem" }}>{formatInt(start + index + 1)}</td>
                         <td style={{ padding: "0.3rem 0.5rem", wordBreak: "break-all" }}>
                           <code dir="auto">{f.path}</code>
@@ -1440,11 +1449,11 @@ const SummaryScreen = React.memo(function SummaryScreen({
           <button className="secondary" disabled={!summary.outputPath} onClick={onOpenFolder}>{tr("button.open_folder")}</button>
           <button className="secondary" onClick={onCopyReport}>{tr("button.copy_report")}</button>
           <button className="secondary" onClick={onExportJson}>{tr("button.export_json")}</button>
-          <button className="secondary" onClick={onClose}>{tr("button.close_report")}</button>
+          {completed && <button className="secondary" disabled={workPending} onClick={onClose}>{tr("button.close_report")}</button>}
           <button className="secondary" disabled={workPending} onClick={onReset}>{tr("button.reset")}</button>
-          <button className="primary" disabled={!canRun} aria-busy={starting} onClick={onRunAgain}>
+          {matchesSettings && <button className={completed ? "primary" : "secondary"} disabled={!canRun} aria-busy={starting} onClick={onRunAgain}>
             {tr(starting ? "message.starting" : "button.run_again")}
-          </button>
+          </button>}
         </div>
       </footer>
     </section>
@@ -1514,6 +1523,7 @@ const InputSection = React.memo(function InputSection({
 
   function remove(index?: number) {
     const next = index === undefined ? "" : paths.filter((_, i) => i !== index).join("\n");
+    setInputsEdited(true);
     setUndo({ before: inputsText, after: next });
     focusAfterRemoval.current = index ?? 0;
     onInputsChange(next);
@@ -1695,7 +1705,7 @@ const ProcessingSection = React.memo(function ProcessingSection({
             </select>
           </label>
 
-          <div className="row">
+          <div className="row validation-field-row">
             <div className="field" title={tr("tooltip.processing.disk_buckets")}>
               <label htmlFor="disk-buckets">{tr("field.disk_buckets")}</label>
               <input
@@ -1835,6 +1845,7 @@ type OutputSectionProps = {
   isFocusMode: boolean;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onFormChange: React.Dispatch<React.SetStateAction<FormState>>;
+  startFailure: string;
   onStartJob: () => void;
   onCancelJob: () => void;
 };
@@ -1858,6 +1869,7 @@ const OutputSection = React.memo(function OutputSection({
   tr,
   onFormChange,
   onStartJob,
+  startFailure,
   onCancelJob,
 }: OutputSectionProps) {
   const stageLabel = progress.stage === "-" ? tr("message.starting") : formatStageLabel(progress.stage, tr);
@@ -2008,9 +2020,10 @@ const OutputSection = React.memo(function OutputSection({
         <span>{tr("field.allow_overwrite")}</span>
       </label>
 
+      {startFailure && <p id="admission-error" className="errors admission-error" role="alert">{startFailure}</p>}
       <div className="button-row">
         <button className="primary" disabled={!canRun} aria-busy={starting}
-          aria-describedby={Object.keys(validationErrors).length > 0 ? "run-requirements" : undefined}
+          aria-describedby={startFailure ? "admission-error" : Object.keys(validationErrors).length > 0 ? "run-requirements" : undefined}
           onClick={onStartJob}>
           {tr(starting ? "message.starting" : runButtonKey(runStatus))}
         </button>
@@ -2612,6 +2625,16 @@ function App({ initialLocale }: { initialLocale: Locale }) {
   const [appInfo, setAppInfo] = React.useState<AppInfo | null>(null);
   const [jobState, dispatch] = React.useReducer(jobReducer, INITIAL_JOB_STATE);
   const [reportMessage, setReportMessage] = React.useState("");
+  const reportActionId = React.useRef(0);
+  const beginReportFeedback = React.useCallback(() => {
+    const id = ++reportActionId.current;
+    return (text: string) => {
+      if (id === reportActionId.current) setReportMessage(text);
+    };
+  }, []);
+  const [hiddenReportId, setHiddenReportId] = React.useState<number | null>(null);
+  const [submittedForm, setSubmittedForm] = React.useState<FormState | null>(null);
+  const [admissionFailure, setAdmissionFailure] = React.useState<{ form: FormState; message: string } | null>(null);
   const [runtimeReady, setRuntimeReady] = React.useState(false);
   const [cancelFeedback, setCancelFeedback] = React.useState<{ jobId: number; message: string; locked: boolean } | null>(null);
   const [telemetryFeedback, setTelemetryFeedback] = React.useState("");
@@ -2711,11 +2734,10 @@ function App({ initialLocale }: { initialLocale: Locale }) {
     () => escapeControlChars(separatorPreview),
     [separatorPreview],
   );
-  const showSummaryScreen = lastSummary !== null && runStatus !== "running";
-  const summaryBadge = React.useMemo(
-    () => (lastSummary ? buildSummaryBadge(lastSummary) : null),
-    [lastSummary],
-  );
+  const showSummaryScreen = lastSummary !== null && lastSummary.jobId !== hiddenReportId && runStatus !== "running";
+  const matchesSettings = !!lastSummary && !!submittedForm &&
+    (Object.keys(submittedForm) as (keyof FormState)[]).every((key) => submittedForm[key] === form[key]);
+  const startFailure = admissionFailure?.form === form ? admissionFailure.message : "";
   const summaryStageRows = React.useMemo(() => {
     if (!lastSummary?.stageDurationsMs) {
       return [] as Array<[string, number]>;
@@ -3067,6 +3089,8 @@ function App({ initialLocale }: { initialLocale: Locale }) {
     }
 
     if (!beginWork("start")) return;
+    reportActionId.current += 1;
+    setAdmissionFailure(null);
     outputPickerRequest.current += 1;
     startPendingRef.current = true;
     const starting = t(localeRef.current, "message.starting");
@@ -3100,18 +3124,21 @@ function App({ initialLocale }: { initialLocale: Locale }) {
         setReportMessage(canceled);
         return;
       }
+      setSubmittedForm(form);
       dispatch({ type: "job_invoke_ok", jobId: res.jobId, message: starting });
       setReportMessage("");
     } catch (err) {
       if (commandErrorHasCategory(err, "busy") || commandErrorHasCategory(err, "job_busy")) {
         const running = await invoke<RuntimeState>("get_runtime_state").catch(() => null);
         if (running?.isRunning && running.activeJobId !== null) {
+          setSubmittedForm(null);
           dispatch({ type: "job_invoke_ok", jobId: running.activeJobId, message: t(localeRef.current, "message.job_started") });
           setReportMessage("");
           return;
         }
       }
       const failure = t(localeRef.current, "message.start_failed", { detail: commandErrorMessage(err) });
+      setAdmissionFailure({ form, message: failure });
       dispatch({ type: "job_invoke_err", message: failure });
       setReportMessage(failure);
     } finally {
@@ -3244,42 +3271,46 @@ function App({ initialLocale }: { initialLocale: Locale }) {
     if (lastSummary?.status !== "success" || !lastSummary.outputPath) {
       return;
     }
+    const feedback = beginReportFeedback();
     try {
       await invoke("open_output", { req: { path: lastSummary.outputPath } });
-      setReportMessage("");
+      feedback("");
     } catch (err) {
-      setReportMessage(t(localeRef.current, "message.open_output_failed", { detail: commandErrorMessage(err) }));
+      feedback(t(localeRef.current, "message.open_output_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary]);
+  }, [beginReportFeedback, lastSummary]);
 
   const openSummaryFolder = React.useCallback(async () => {
     if (!lastSummary) {
       return;
     }
+    const feedback = beginReportFeedback();
     try {
       await invoke("open_output_folder", { req: { path: lastSummary.outputPath } });
-      setReportMessage("");
+      feedback("");
     } catch (err) {
-      setReportMessage(t(localeRef.current, "message.open_output_folder_failed", { detail: commandErrorMessage(err) }));
+      feedback(t(localeRef.current, "message.open_output_folder_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary]);
+  }, [beginReportFeedback, lastSummary]);
 
   const copySummaryReport = React.useCallback(async () => {
     if (!lastSummary) {
       return;
     }
+    const feedback = beginReportFeedback();
     try {
       await navigator.clipboard.writeText(buildSummaryReport(lastSummary));
-      setReportMessage(t(localeRef.current, "message.report_copied"));
+      feedback(t(localeRef.current, "message.report_copied"));
     } catch (err) {
-      setReportMessage(t(localeRef.current, "message.copy_report_failed", { detail: commandErrorMessage(err) }));
+      feedback(t(localeRef.current, "message.copy_report_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary, buildSummaryReport]);
+  }, [beginReportFeedback, lastSummary, buildSummaryReport]);
 
   const exportSummaryJson = React.useCallback(async () => {
     if (!lastSummary) {
       return;
     }
+    const feedback = beginReportFeedback();
     try {
       const defaultName = `run-summary-${lastSummary.jobId}.json`;
       const selected = await save({
@@ -3310,18 +3341,28 @@ function App({ initialLocale }: { initialLocale: Locale }) {
           ),
         },
       });
-      setReportMessage(t(localeRef.current, "message.summary_exported"));
+      feedback(t(localeRef.current, "message.summary_exported"));
     } catch (err) {
-      setReportMessage(t(localeRef.current, "message.export_summary_failed", { detail: commandErrorMessage(err) }));
+      feedback(t(localeRef.current, "message.export_summary_failed", { detail: commandErrorMessage(err) }));
     }
-  }, [lastSummary, appInfo]);
+  }, [beginReportFeedback, lastSummary, appInfo]);
 
   const closeSummaryReport = React.useCallback(() => {
-    dispatch({ type: "reset_summary" });
+    reportActionId.current += 1;
+    setHiddenReportId(lastSummary?.jobId ?? null);
     setReportMessage("");
-  }, [dispatch]);
+  }, [lastSummary]);
+
+  const reopenReport = React.useCallback(() => {
+    setHiddenReportId(null);
+    setReportMessage("");
+  }, []);
 
   const resetApp = React.useCallback(() => {
+    reportActionId.current += 1;
+    setSubmittedForm(null);
+    setHiddenReportId(null);
+    setAdmissionFailure(null);
     dispatch({ type: "reset_job", message: t(localeRef.current, "message.idle") });
     setReportMessage("");
     setInputsDragActive(false);
@@ -3945,10 +3986,11 @@ function App({ initialLocale }: { initialLocale: Locale }) {
         updateMessage={updateMessage}
         canCheckForUpdates={!!appInfo?.appVersion}
         availableUpdate={availableUpdate}
-        runStatus={runStatus}
+        runStatus={showSummaryScreen && lastSummary ? (lastSummary.status === "success" ? "done" : lastSummary.status) : runStatus}
         isFocusMode={isFocusMode}
         tr={tr}
         onLocaleChange={onLocaleChange}
+        onReopenReport={lastSummary && !showSummaryScreen && !workUnavailable ? reopenReport : undefined}
         onCheckForUpdates={onCheckForUpdates}
       />
 
@@ -3969,13 +4011,13 @@ function App({ initialLocale }: { initialLocale: Locale }) {
         />
       ) : null}
 
-      {showSummaryScreen && lastSummary && summaryBadge ? (
+      {showSummaryScreen && lastSummary ? (
         <main className="summary-main" aria-labelledby="summary-title">
           <SummaryScreen
             summary={lastSummary}
             titleRef={summaryTitleRef}
             message={reportMessage}
-            summaryBadge={summaryBadge}
+            matchesSettings={matchesSettings}
             summaryTopStages={summaryTopStages}
             summaryStageRows={summaryStageRows}
             appInfo={appInfo}
@@ -4048,6 +4090,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
                 isFocusMode={isFocusMode}
                 tr={tr}
                 onFormChange={setForm}
+                startFailure={startFailure}
                 onStartJob={startJob}
                 onCancelJob={cancelJob}
               />
@@ -4139,7 +4182,7 @@ function App({ initialLocale }: { initialLocale: Locale }) {
             <TelemetryFooter
               progress={progress}
               runStatus={runStatus}
-              message={telemetryFeedback || message}
+              message={telemetryFeedback || (admissionFailure && jobMessage === admissionFailure.message ? "" : message)}
               isFocusMode={isFocusMode}
               tr={tr}
             />

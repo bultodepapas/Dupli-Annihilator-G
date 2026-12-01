@@ -2,7 +2,7 @@
 
 **December 1, 2026.** The shipping interface is a React dashboard embedded in Tauri's WKWebView. On the built-in Retina display, AppKit reported a 1440 × 900 point desktop, a 1440 × 870 point usable frame and a **1440 × 838 point web view**. The original layout left 409 points for the running job. On the revised screen, the job has 843 points in native Accessibility measurements, telemetry sits beside it and Cancel receives keyboard focus. A real job produced the expected output and a second job canceled without creating its destination.
 
-The second pass covers file selection, stale tool results, language loading and the time between a native job event and its appearance in the window. [Follow-up measurements](#follow-up-on-file-selection-and-job-feedback)
+The second pass covers file selection, stale tool results, language loading and event delivery. The latest pass covers overlapping folder selections, preflight errors and reopening reports. [Second pass](#follow-up-on-file-selection-and-job-feedback) · [Latest measurements](#folder-selection-validation-and-report-recovery)
 
 **Before** · Native window during disk partitioning
 
@@ -125,3 +125,44 @@ Default startup reads 32.3% less JavaScript. The complete set of shipped scripts
 The production build passed TypeScript checks. All 30 UI/IPC tests, six rendered viewport cases, eight native bridge tests, 146 Rust workspace tests and three release-tool tests passed. In the new input review, axe-core 4.10.3 found zero WCAG 2/2.1 A or AA violations at 1440 × 838 and 390 × 700 in Spanish and 768 × 700 in Arabic. The document and the path list fit horizontally in all three cases. Native VoiceOver speech, physical touch and non-Mac webviews have separate coverage needs.
 
 The final arm64 Release bundle is 18.70 MiB and passes strict ad hoc code-signature verification. Its executable SHA-256 is `7ffa5280f39dbd5c71e6a07bf89a1eb7a5a76acdf1a5648b72ff5ec70f9ece1c`. An isolated copy in WKWebView processed the two source paths into the expected 22 bytes, focused Cancel during partitioning of the 288 MB fixture and reached the cancellation report with the destination absent. Removing a file and choosing Undo restored the exact two input lines. Switching to Spanish and French worked, and a fresh process reopened in French. This local build has an ad hoc signature and has not been notarized for distribution.
+
+## Folder selection, validation and report recovery
+
+The baseline for this pass was the preceding arm64 Release with executable SHA-256 beginning `7ffa5280`. Native observations used an isolated copy, disposable directories and the 1440 × 838 point WKWebView. Browser comparisons used the equivalent production JavaScript bundles with mocked IPC.
+
+| Priority | Reproduction and impact | Implemented change and verification |
+| --- | --- | --- |
+| P1 | Disk mode enabled Run with 4,097 buckets. Rust's maximum is 4,096. Switching to Auto could hide edited disk parameters while still sending them to Rust. Startup also presented the ordinary empty input list as an error in Telemetry. | Run now lists outstanding requirements beside the control. Each link focuses its field. Edited invalid fields expose their message through `aria-invalid` and `aria-describedby`. Auto keeps customized disk settings visible, including when the engine may choose Disk. The test rejects 4,097, accepts 4,096 and checks the actual configuration sent across IPC. Keyboard checks covered English, Spanish and Arabic RTL. [Form and payload](../apps/desktop/src/main.tsx) · [UI tests](../apps/desktop/tests/desktop.test.mjs) · [Rust bounds](../crates/core/src/config.rs) |
+| P1 | An empty folder and a missing path were both rejected before a job ID existed. The native explanation appeared at y=790 while the path editor was at y=241. After admission, an invalid PDF opened a failed report with zero-valued output metrics before the cause. At 390 × 700, a representative failed report placed its reason at y=1,438. | Admission failures now appear beside Retry. A configuration edit clears the obsolete failure. An interrupted report opens with the publication status, native reason and an Edit settings action. Success metrics appear only on completed runs. Each of six viewport tests asserts that the error starts and ends within the first viewport. The original backend text stays available for diagnosis. [Report and recovery](../apps/desktop/src/main.tsx) · [Viewport regression](../apps/desktop/tests/layout.test.mjs) |
+| P2 | Closing a report preserved the form but discarded the report. A later copy or export required running the job again, which could prompt for permission to overwrite the existing destination. | Last report reopens the most recent report during setup. New settings survive the round trip. Run Again is available on the report when the current form matches the admitted run. Reset or admission of a new job clears the prior report. Late feedback from a previous action cannot replace the current action's result. [Navigation and action tests](../apps/desktop/tests/desktop.test.mjs) |
+| P2 | A report mounted one DOM element per warning. Rust can append one warning per failed PDF. An artificial report with 5,000 warnings mounted all of them. Sub-100 ms times also appeared as `00:00.0` in the stage table. | Warning lists use 100-row pages. On success, the warning count in the header focuses the diagnostics. Copy and JSON export retain every warning. Short stage and total times show the milliseconds recorded by Rust. A regression verifies page two, a full 205-warning export and a measured 12 ms stage. [Report tests](../apps/desktop/tests/desktop.test.mjs) · [Warning source](../crates/job_runner/src/lib.rs) |
+| P2 | Selecting a directory and several of its descendants repeated the same filesystem enumeration before the overwrite decision. | The backend remembers completed directories for one expansion. Each entry records whether an eligible input remained after excluding the destination. Sorted order within each selection, selection order, and explicit empty or unreadable directory errors are preserved. Separate requests re-read the filesystem. [Expansion logic](../crates/backend/src/lib.rs) · [Folder regressions](../crates/backend/tests/backend_smoke.rs) |
+
+### Admission measurements on Apple Silicon
+
+The harness called the same `BackendService::start_job` entry point as the desktop bridge. Each median uses seven warm calls with 14,401 compatible files and an existing output, stopping at the overwrite decision. An independently authorized overwrite then completed with 14,401 input files and 28,801 tokens. The previous destination contributed no tokens.
+
+| Selection | Previous median | Revised median |
+| --- | ---: | ---: |
+| One root directory | 200.66 ms | 198.26 ms |
+| Root and overlapping descendants, 19 selections in total | 541.87 ms | 197.58 ms |
+
+The saving of 63.5% applies to preparing the overlapping selection on this filesystem. The cache uses space proportional to the number of visited directories and is discarded at the end of the request.
+
+### Report measurements and final build
+
+| Observation | Previous Release or bundle | Revised Release or bundle |
+| --- | ---: | ---: |
+| Native empty-folder or missing-path message, vertical position in the 838-point view | 790 pt | 491 pt, 53 pt from Retry |
+| Native invalid-PDF reason, vertical position in the same view | 345 pt | 206 pt |
+| Representative failed report, vertical position of reason at 390 × 700 in Spanish, Chromium | 1,438 px | 289 px |
+| Rendered warning rows with 5,000 supplied warnings | 5,000 | 100 |
+| Median IPC delivery to laid-out report for those 5,000 warnings, Chromium | 75 ms | 16 ms |
+
+The warning experiment used a fresh Chromium context for each of five runs per bundle on this Mac. The previous timings were 59, 67, 75, 79 and 83 ms. The revised timings were 9, 16, 28, 18 and 16 ms. This includes React updates, DOM inspection and forced layout after mocked delivery. Serialization and the full warning payload still scale with the number of warnings.
+
+![Spanish failed-report layout at 1440 × 838. The publication status, PDF reader error and Edit settings button appear together before the diagnostics.](assets/desktop-ui-audit/report-recovery.webp)
+
+The signed local arm64 Release produced the expected 11 bytes for a literal separator and 22 bytes for a two-input job. Canceling a real 288 MB disk job left its destination absent. In native WKWebView, Edit settings restored the failed job's input and Last report reopened its original error after the input was edited. A reopened success report saved a new 2,958-byte JSON file through the native macOS Save dialog. Reading it back confirmed job 1, success, three scanned tokens, two unique tokens, one duplicate and ten output bytes. The UI tests also check the complete 205-warning payload. The 35 UI/IPC tests, six rendered viewport cases, eight native bridge tests and 149 Rust workspace tests passed. Axe reported zero automated WCAG 2/2.1 A or AA violations on the representative failed report in Spanish at 1440 × 838 and 390 × 700 and in Arabic at 768 × 700. VoiceOver speech and cross-platform native rendering were outside this pass.
+
+The local Release bundle is 18.78 MiB. The arm64 executable SHA-256 is `a310f5bbb76ef1fe1ed45f5a403c93c3e3a4db7c5f8fc17cd8485ec1bedc14b5`. The bundle passed strict ad hoc signature verification on this Mac. Distribution notarization was outside this build.

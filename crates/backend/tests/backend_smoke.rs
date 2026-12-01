@@ -368,8 +368,10 @@ fn folder_rerun_omits_the_destination_and_deduplicates_overlapping_roots() {
     let output = dir.path().join("ready.csv");
     fs::write(&input, b"current current").unwrap();
     fs::write(&output, b"obsolete").unwrap();
-    let mut config = make_ram_config(dir.path().to_path_buf(), output.clone());
-    config.inputs.extend([nested, input]);
+    let mut config = make_ram_config(nested.clone(), output.clone());
+    config
+        .inputs
+        .extend([dir.path().to_path_buf(), nested, input]);
     config.allow_overwrite = true;
 
     let backend = BackendService::new();
@@ -388,6 +390,105 @@ fn folder_rerun_omits_the_destination_and_deduplicates_overlapping_roots() {
         }
     }
     panic!("missing Done event");
+}
+
+#[test]
+fn overlapping_folders_preserve_first_selection_and_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let output = dir.path().join("ready.csv");
+    fs::write(nested.join("z.txt"), b"second").unwrap();
+    fs::write(nested.join("a.txt"), b"first").unwrap();
+    fs::write(dir.path().join("0.txt"), b"third").unwrap();
+    fs::write(dir.path().join("zzz.txt"), b"fourth").unwrap();
+    fs::write(&output, b"previous").unwrap();
+    let alias = nested.join("old-output.csv");
+    fs::hard_link(&output, &alias).unwrap();
+
+    let mut request = make_ram_request(
+        nested.to_str().unwrap().into(),
+        output.to_str().unwrap().into(),
+    );
+    request.config.inputs.extend([
+        dir.path().to_str().unwrap().into(),
+        nested.to_str().unwrap().into(),
+    ]);
+    request.config.allow_overwrite = true;
+    let backend = BackendService::new();
+    backend.start_job(request).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match backend.next_event_timeout(Duration::from_millis(100)) {
+            Some(BackendJobEvent::Done { stats, .. }) => {
+                assert_eq!(stats.files, 4);
+                assert_eq!(fs::read(output).unwrap(), b"first,second,third,fourth");
+                assert_eq!(fs::read(alias).unwrap(), b"previous");
+                return;
+            }
+            Some(BackendJobEvent::Error { message, .. }) => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    panic!("missing Done event");
+}
+
+#[test]
+fn an_explicit_output_only_folder_still_reports_no_compatible_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(dir.path().join("input.txt"), b"current").unwrap();
+    let output = nested.join("ready.csv");
+    fs::write(&output, b"previous").unwrap();
+    let backend = BackendService::new();
+    let mut config = make_ram_config(dir.path().to_path_buf(), output.clone());
+    config.inputs.push(nested.clone());
+    config.allow_overwrite = true;
+
+    let error = backend.start_job_native(config, || false).unwrap_err();
+    assert_eq!(error.category, "invalid_config");
+    assert_eq!(
+        error.message,
+        format!("no compatible files found in folder: {}", nested.display())
+    );
+    assert!(!backend.get_runtime_state().is_running);
+    assert_eq!(fs::read(output).unwrap(), b"previous");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_read_error_is_reported_even_when_another_input_is_available() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let unreadable = dir.path().join("unreadable");
+    fs::create_dir(&unreadable).unwrap();
+    fs::write(unreadable.join("in.txt"), b"restricted").unwrap();
+    fs::write(dir.path().join("input.txt"), b"current").unwrap();
+    let output = dir.path().join("ready.csv");
+    fs::write(&output, b"previous").unwrap();
+    let permissions = fs::metadata(&unreadable).unwrap().permissions();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0)).unwrap();
+    if fs::read_dir(&unreadable).is_ok() {
+        fs::set_permissions(&unreadable, permissions).unwrap();
+        return;
+    }
+
+    let backend = BackendService::new();
+    let mut config = make_ram_config(dir.path().to_path_buf(), output.clone());
+    config.allow_overwrite = true;
+    let outcome = backend.start_job_native(config, || false);
+    fs::set_permissions(&unreadable, permissions).unwrap();
+
+    let error = outcome.unwrap_err();
+    assert_eq!(error.category, "runtime_error");
+    assert_eq!(
+        error.message,
+        format!("cannot read directory: {}", unreadable.display())
+    );
+    assert!(!backend.get_runtime_state().is_running);
+    assert_eq!(fs::read(output).unwrap(), b"previous");
 }
 
 #[test]

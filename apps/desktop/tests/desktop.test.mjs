@@ -219,7 +219,7 @@ test("keyboard focus follows the exact run and terminal report, with one cancel 
   open.click();
   assert.equal(app.sent("open_output").length, 0);
 
-  app.button("CLOSE REPORT", summary).click();
+  app.button("Edit settings", summary).click();
   await until(() => app.inputs() && app.window.document.activeElement === app.inputs(), "input focus restored after close");
   assert.equal(app.query(".workspace-tools").hasAttribute("inert"), false);
 });
@@ -266,7 +266,7 @@ test("length filter exposes separate bounds and blocks invalid input before IPC"
 test("Run lists missing requirements and links to fields with associated errors", async (t) => {
   const app = await mount(t);
   assert.equal(app.button("RUN").disabled, true);
-  assert.equal(app.inputs().getAttribute("aria-invalid"), "false");
+  assert.notEqual(app.inputs().getAttribute("aria-invalid"), "true");
   assert.equal(app.query(".telemetry .errors"), null, "blank initial configuration is not a telemetry error");
   const inputsLink = app.query('.output-card a[href="#input-paths"]');
   assert.ok(inputsLink, "Run identifies missing inputs before an attempt");
@@ -293,6 +293,13 @@ test("Run lists missing requirements and links to fields with associated errors"
   app.enter(separator, " ");
   await until(() => !app.button("RUN").disabled, "a literal space separator is valid");
   assert.equal(app.query(".validation-feedback"), null);
+
+  app.query("#input-review-toggle").click();
+  (await until(() => app.query("[data-input-index]"), "input review opened")).click();
+  const reviewLink = await until(() => app.query('.output-card a[href="#input-paths"]'), "Run identifies the empty review");
+  reviewLink.click();
+  await until(() => app.inputs() && app.window.document.activeElement === app.inputs(), "the link reopens and focuses the editor");
+  assert.match(app.inputs().getAttribute("aria-describedby"), /input-paths-error/);
 });
 
 test("disk limits follow Rust, and Auto preserves editable disk tuning", async (t) => {
@@ -302,8 +309,6 @@ test("disk limits follow Rust, and Auto preserves editable disk tuning", async (
   const [mode] = processing.querySelectorAll("select");
   app.enter(mode, "disk");
   const buckets = await until(() => processing.querySelector('input[type="number"]'), "Disk exposes the tuning controls");
-  const bytes = processing.querySelectorAll('input[type="number"]')[1];
-  const diskOrdering = processing.querySelectorAll("select")[2];
   const run = app.query(".output-card .primary");
 
   app.enter(buckets, "4097");
@@ -313,6 +318,8 @@ test("disk limits follow Rust, and Auto preserves editable disk tuning", async (
   assert.equal(buckets.max, "4096");
   app.enter(buckets, "");
   assert.equal(buckets.value, "", "a cleared number is not replaced with zero");
+  app.enter(mode, "ram");
+  await until(() => !run.disabled && !app.query("#disk-buckets"), "RAM ignores hidden disk settings");
   app.enter(mode, "auto");
   await until(() => app.query('.output-card a[href="#disk-buckets"]'), "Auto still validates and exposes edited disk settings");
   app.query('.output-card a[href="#disk-buckets"]').click();
@@ -320,12 +327,13 @@ test("disk limits follow Rust, and Auto preserves editable disk tuning", async (
   assert.equal(app.window.document.activeElement, autoBuckets);
   assert.equal(run.disabled, true);
   app.enter(autoBuckets, "4096");
+  const bytes = app.query("#disk-run-bytes");
   app.enter(bytes, "1000000.5");
   await until(() => app.query('.output-card a[href="#disk-run-bytes"]'), "byte count must be an integer");
   app.enter(bytes, "9007199254740992");
   assert.equal(run.disabled, true, "unsafe integer cannot be transported in JSON");
   app.enter(bytes, "1000000");
-  app.enter(diskOrdering, "global_perfect");
+  app.enter(processing.querySelectorAll("select")[2], "global_perfect");
   await until(() => !run.disabled, "inclusive Rust boundaries allow the run");
   run.click();
   const [{ req: { config } }] = await until(() => {
@@ -600,7 +608,7 @@ test("full summary export preserves Auto decisions and report actions expose err
   assert.equal(exportResult.summary.modeEffective, rawSummary.mode_effective);
   assert.equal(exportResult.rawSummarySchemaVersion, 1);
   assert.deepEqual(exportResult.rawSummary, rawSummary);
-  assert.match(app.query(".summary-main").textContent, /MISSION REPORT/);
+  assert.equal(app.query("#summary-title").textContent, "Run Complete");
 });
 
 test("frequency pagination limits DOM rows, keeps focus, and resets on the next result", async (t) => {
@@ -1089,4 +1097,78 @@ test("an old checker dialog and query cannot replace the newer loaded list", asy
   assert.equal(path.value, "/tmp/newer.txt");
   assert.equal(checker.querySelector(".checker-found"), null);
   assert.ok(app.button("CHECK", checker));
+});
+
+test("a rejected start explains the problem beside Retry until the configuration changes", async (t) => {
+  const app = await mount(t, {
+    start_job: () => { throw { category: "invalid_input", message: "No compatible files in folder /tmp/empty" }; },
+  });
+  app.enter(app.inputs(), "/tmp/empty");
+  (await until(() => !app.button("RUN").disabled && app.button("RUN"), "Run available")).click();
+  const error = await until(() => app.query(".output-card #admission-error"), "admission failure shown near Run");
+  assert.match(error.textContent, /No compatible files in folder/);
+  assert.equal(app.button("RETRY").getAttribute("aria-describedby"), error.id);
+  assert.ok(!app.query(".telemetry").textContent.includes("No compatible files"));
+  app.enter(app.inputs(), "/tmp/valid.txt");
+  await until(() => !app.query("#admission-error"), "edited settings clear the old rejection");
+  assert.equal(app.button("Last report"), undefined);
+});
+
+test("a failed report preserves its reason, warning pages and original settings across navigation", async (t) => {
+  let exportResult;
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    "plugin:dialog|save": () => "/tmp/report.json",
+    export_summary_json: ({ req }) => { exportResult = JSON.parse(req.content); },
+  });
+  await app.startExact();
+  const reason = "Invalid PDF header in /tmp/source.txt";
+  const warnings = Array.from({ length: 205 }, (_, i) => "Warning " + (i + 1));
+  app.events.push(jobEvent("error", 1, { message: reason }), jobEvent("summary", 1, { summary: {
+    job_id: 1, status: "error", error_message: reason, output_path: defaultPath,
+    elapsed_ms: 41, stage_durations_ms: { Planning: 12 }, warnings,
+  } }));
+  const report = await until(() => app.query(".summary-main"), "failed report shown");
+  assert.equal(report.querySelector("#report-outcome-detail").textContent, reason);
+  assert.equal(report.querySelector(".summary-hero-value"), null);
+  assert.match(report.textContent, /41 ms/);
+  assert.match(report.textContent, /12 ms/);
+  assert.equal(report.querySelectorAll(".report-warning-list li").length, 100);
+  app.button("Next page", report).click();
+  await until(() => report.querySelector(".report-warning-list li").textContent === "Warning 101", "next warning page");
+  app.button("EXPORT JSON").click();
+  await until(() => exportResult, "export received all warnings");
+  assert.equal(exportResult.rawSummary.warnings.length, 205);
+
+  app.button("Edit settings").click();
+  await until(() => app.inputs()?.value === "/tmp/source.txt", "form restored");
+  app.enter(app.inputs(), "/tmp/new.txt");
+  app.button("Last report").click();
+  await until(() => app.query("#report-outcome-detail")?.textContent === reason, "historical report reopens");
+  assert.ok(!app.button("RUN AGAIN"), "prior report cannot run silently with edited settings");
+  app.button("Edit settings").click();
+  await until(() => app.inputs()?.value === "/tmp/new.txt", "browsing the report preserves edits");
+});
+
+test("a late report action cannot overwrite feedback from a later action", async (t) => {
+  const oldOpen = deferred();
+  const app = await mount(t, {
+    start_job: () => ({ jobId: 1 }),
+    open_output: async () => {
+      await oldOpen.promise;
+      throw new Error("stale open failure");
+    },
+    "plugin:dialog|save": () => "/tmp/current-report.json",
+    export_summary_json: () => {},
+  });
+  await app.startExact();
+  await app.completeExact(1, { warnings: ["A formatting warning"] });
+  app.button("Warnings (1)").click();
+  assert.equal(app.window.document.activeElement, app.query("#report-warnings"));
+  app.button("OPEN OUTPUT").click();
+  app.button("EXPORT JSON").click();
+  const message = await until(() => app.query(".summary-action-message")?.textContent.match(/exported/i)?.[0], "current export confirmed");
+  oldOpen.resolve();
+  await delay(30);
+  assert.ok(app.query(".summary-action-message").textContent.includes(message));
 });

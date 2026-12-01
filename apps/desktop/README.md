@@ -7,8 +7,8 @@ This folder contains the desktop application for `Dupli-Annihilator-G`.
 1. Add input paths with the picker, by dropping files or by pasting one path per line. Choose **Review** to remove a path or clear the selection. **Undo** restores the previous selection.
 2. Choose processing mode and ordering.
 3. Set output file path and separator.
-4. Run the job and watch telemetry.
-5. Cancel, run again, or retry when needed.
+4. Run the job and watch telemetry. If a setting prevents execution, select its message beside **Run** to focus that field.
+5. After an error or cancellation, choose **Edit settings** to return to the same inputs. **Last report** reopens the most recent report while preparing the next job. A new admitted job or **Reset** clears that report.
 
 ## Features Available in UI
 
@@ -31,9 +31,9 @@ This folder contains the desktop application for `Dupli-Annihilator-G`.
   - cancel an active wordlist load, frequency analysis, set operation, or fuzzy cluster before it publishes results
   - progress and metrics (files, tokens, unique, duplicates, throughput, elapsed, ETA)
   - an active job wakes the dashboard when its phase changes or its report arrives. Consecutive progress samples can share one screen update.
-  - terminal `MISSION REPORT` screen with:
+  - terminal report with:
     - key results (`unique`, `duplicates`, `reduction`, output details)
-    - diagnostics (`warnings`, stage timeline, mode/order context)
+    - diagnostics (paged warnings, stage timeline, mode/order context)
     - actions (`OPEN OUTPUT`, `OPEN FOLDER`, `COPY REPORT`, `EXPORT JSON`, `RUN AGAIN`)
 
 ## Localization

@@ -107,6 +107,26 @@ test("desktop controls remain reachable when the window size or layout direction
       for (const button of await page.locator(".summary-footer button:enabled").all()) {
         await button.click({ trial: true });
       }
+      await banner.locator(".toast-close").click();
+      await page.locator(".summary-footer .primary").click();
+      await page.locator(".output-cancel-cta").waitFor();
+      await page.evaluate(() => {
+        window.events.push(
+          { topic: "job://error", payload: { job_id: 1, message: "Invalid PDF header" } },
+          { topic: "job://summary", payload: { job_id: 1, summary: {
+            job_id: 1, status: "error", error_message: "Invalid PDF header", output_path: "/tmp/desktop-layout/output.txt",
+          } } },
+        );
+      });
+      const reason = page.locator("#report-outcome-detail");
+      await reason.waitFor();
+      const reasonBox = await reason.boundingBox();
+      assert.ok(reasonBox.y >= 0 && reasonBox.y + reasonBox.height <= height, "failure reason appears in the first viewport");
+      await assertFits(page, ".report-outcome, .summary-interrupted");
+      await page.locator(".report-outcome button").click();
+      assert.equal(await page.locator("#input-paths").inputValue(), "/tmp/desktop-layout/source.txt");
+      await page.locator(".last-report-button").click();
+      assert.equal(await reason.textContent(), "Invalid PDF header");
     });
   }
 });

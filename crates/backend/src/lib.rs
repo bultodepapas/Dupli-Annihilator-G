@@ -87,7 +87,10 @@ fn collect_compatible_files(
     // A skipped subtree can still make its parent a valid input folder.
     for key in visited.into_iter().rev() {
         if key != root_key && directory_has_inputs[&key] {
-            if let Some(parent) = key.parent().and_then(|parent| directory_has_inputs.get_mut(parent)) {
+            if let Some(parent) = key
+                .parent()
+                .and_then(|parent| directory_has_inputs.get_mut(parent))
+            {
                 *parent = true;
             }
         }
@@ -128,18 +131,14 @@ fn expand_paths(
             }
             add_input(path)?;
         } else if metadata.is_dir() {
-            let has_inputs = collect_compatible_files(
-                &path,
-                &mut directory_has_inputs,
-                is_canceled,
-                |input| {
+            let has_inputs =
+                collect_compatible_files(&path, &mut directory_has_inputs, is_canceled, |input| {
                     if matches_output(&input)? {
                         return Ok(false);
                     }
                     add_input(input)?;
                     Ok(true)
-                },
-            )?;
+                })?;
             if !has_inputs {
                 return Err(InputError::NoCompatibleFiles(path).into());
             }

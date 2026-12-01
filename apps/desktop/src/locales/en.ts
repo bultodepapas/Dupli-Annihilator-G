@@ -42,6 +42,10 @@ export const en = {
   "button.installing_update": "INSTALLING...",
   "button.restart_to_apply": "RESTART TO APPLY",
 
+  "button.edit_settings": "Edit settings",
+  "button.last_report": "Last report",
+  "summary.warnings_count": "Warnings ({count})",
+  "summary.unpublished": "No output file was published",
   "inputs.selected": "Selected paths ({count})",
   "inputs.edit": "Edit paths",
   "inputs.review": "Review ({count})",
@@ -221,11 +225,14 @@ export const en = {
   "confirm.overwrite.title": "Confirm overwrite",
   "confirm.overwrite.body": "Output file already exists:\n{path}\n\nDo you want to overwrite it?",
 
-  "validation.inputs_required": "At least one input file is required.",
-  "validation.output_required": "Output file path is required.",
-  "validation.separator_required": "Separator cannot be empty.",
-  "validation.disk_buckets_min": "Disk buckets must be >= 8.",
-  "validation.disk_run_bytes_min": "Disk run bytes must be >= 1,000,000.",
+  "validation.inputs_required": "Add an input file or folder.",
+  "validation.output_required": "Choose a path for the output file.",
+  "validation.separator_required": "Enter a separator or choose a preset.",
+  "validation.disk_buckets_range": "Use a whole number from {min} to {max} for disk buckets.",
+  "validation.disk_run_bytes_min": "Enter a whole number of at least {min} bytes.",
+  "validation.disk_run_bytes_max": "Enter no more than {max} bytes.",
+  "validation.word_length_min": "Enter a minimum word length from 1 to 10.",
+  "validation.word_length_max": "Enter a maximum word length from 1 to 10.",
 
   "fallback.unknown_error": "unknown error",
 
