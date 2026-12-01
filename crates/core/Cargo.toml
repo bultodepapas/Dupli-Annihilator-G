@@ -8,13 +8,15 @@ anyhow = "1"
 ahash = "0.8"
 hashbrown = "0.14"
 indexmap = "2"
-epub = "2"
-lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
-pdf-extract = "0.7"
+epub = "2.1.6"
+quick-xml = { version = "0.42", features = ["escape-html", "encoding"] }
+pdf-extract = "0.12.1"
 tempfile = "3"
+same-file = "1"
 thiserror = "2"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 [dev-dependencies]
+lopdf = { version = "0.42", default-features = false }
 tempfile = "3"
-zip = { version = "3", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }

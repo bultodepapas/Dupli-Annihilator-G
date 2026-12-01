@@ -1,11 +1,9 @@
 use ahash::RandomState;
 use anyhow::Context;
 use hashbrown::HashSet;
-use std::io::BufReader;
 use std::path::Path;
 
-use crate::text_line_reader::LossyLineReader;
-use crate::token_iter::TokenIter;
+use crate::{cancel::NoCancel, text_line_reader::scan_tokens};
 
 pub struct WordChecker {
     words: HashSet<Box<str>, RandomState>,
@@ -15,14 +13,11 @@ impl WordChecker {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("cannot open wordlist: {}", path.display()))?;
-        let mut reader = LossyLineReader::new(BufReader::new(file));
         let mut words: HashSet<Box<str>, RandomState> = HashSet::with_hasher(RandomState::new());
-        let mut line = String::new();
-        while reader.read_line(&mut line)? > 0 {
-            for token in TokenIter::new(&line) {
-                words.insert(token.into());
-            }
-        }
+        scan_tokens(file, &NoCancel, |token| {
+            words.get_or_insert_with(token, Box::<str>::from);
+            Ok(())
+        })?;
         Ok(Self { words })
     }
 

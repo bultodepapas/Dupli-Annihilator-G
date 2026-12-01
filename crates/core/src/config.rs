@@ -1,4 +1,12 @@
-use std::path::PathBuf;
+use anyhow::Context;
+use same_file::Handle;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const MIN_DISK_BUCKETS: usize = 8;
+pub const MAX_DISK_BUCKETS: usize = 4096;
+pub const MIN_DISK_RUN_BYTES: usize = 1_000_000;
 
 /// Typed error returned by [`Config::validate`].
 ///
@@ -12,14 +20,26 @@ pub enum ConfigError {
     NoOutput,
     #[error("output separator cannot be empty")]
     EmptySeparator,
+    #[error("output file already exists: {0}")]
+    OutputExists(PathBuf),
+    #[error("output path must identify a regular file, without following symlinks: {0}")]
+    InvalidOutputFile(PathBuf),
+    #[error("output directory is missing or is not a directory: {0}")]
+    InvalidOutputParent(PathBuf),
+    #[error("input and output identify the same file: {0}")]
+    InputIsOutput(PathBuf),
     #[error("drop_length_min must be between 1 and 10")]
     DropLengthMinOutOfRange,
     #[error("drop_length_max must be between 1 and 10")]
     DropLengthMaxOutOfRange,
     #[error("drop_length_min ({0}) must be <= drop_length_max ({1})")]
     DropLengthRangeInverted(usize, usize),
+    #[error("drop_length_min and drop_length_max must be supplied together")]
+    IncompleteDropLengthRange,
     #[error("disk_buckets too small")]
     DiskBucketsTooSmall,
+    #[error("disk_buckets must be at most {MAX_DISK_BUCKETS}")]
+    DiskBucketsTooLarge,
     #[error("disk_run_bytes too small")]
     DiskRunBytesTooSmall,
 }
@@ -48,6 +68,8 @@ pub enum DiskAlphabeticalMode {
 pub struct Config {
     pub inputs: Vec<PathBuf>,
     pub output: PathBuf,
+    /// Replace an existing destination only after the complete output is written.
+    pub allow_overwrite: bool,
     pub output_separator: String,
     pub mode: Mode,
     pub ordering: OutputOrdering,
@@ -75,6 +97,7 @@ impl Default for Config {
         Self {
             inputs: Vec::new(),
             output: PathBuf::new(),
+            allow_overwrite: true,
             output_separator: "\n".to_string(),
             mode: Mode::Auto,
             ordering: OutputOrdering::PreserveFirstSeen,
@@ -102,28 +125,79 @@ impl Config {
             return Err(ConfigError::EmptySeparator);
         }
 
-        if let (Some(min), Some(max)) = (self.drop_length_min, self.drop_length_max) {
-            if !(1..=10).contains(&min) {
-                return Err(ConfigError::DropLengthMinOutOfRange);
-            }
-            if !(1..=10).contains(&max) {
-                return Err(ConfigError::DropLengthMaxOutOfRange);
-            }
-            if min > max {
-                return Err(ConfigError::DropLengthRangeInverted(min, max));
-            }
+        self.validate_length_filter()?;
+        if matches!(self.mode, Mode::Auto | Mode::Disk) {
+            self.validate_disk_settings()?;
         }
-
-        if matches!(self.mode, Mode::Disk) {
-            if self.disk_buckets < 8 {
-                return Err(ConfigError::DiskBucketsTooSmall);
-            }
-            if self.disk_run_bytes < 1_000_000 {
-                return Err(ConfigError::DiskRunBytesTooSmall);
-            }
-        }
-
         Ok(())
+    }
+
+    pub fn validate_length_filter(&self) -> Result<(), ConfigError> {
+        let (min, max) = match (self.drop_length_min, self.drop_length_max) {
+            (None, None) => return Ok(()),
+            (Some(min), Some(max)) => (min, max),
+            _ => return Err(ConfigError::IncompleteDropLengthRange),
+        };
+        if !(1..=10).contains(&min) {
+            return Err(ConfigError::DropLengthMinOutOfRange);
+        }
+        if !(1..=10).contains(&max) {
+            return Err(ConfigError::DropLengthMaxOutOfRange);
+        }
+        if min > max {
+            return Err(ConfigError::DropLengthRangeInverted(min, max));
+        }
+        Ok(())
+    }
+
+    fn validate_disk_settings(&self) -> Result<(), ConfigError> {
+        if self.disk_buckets < MIN_DISK_BUCKETS {
+            return Err(ConfigError::DiskBucketsTooSmall);
+        }
+        if self.disk_buckets > MAX_DISK_BUCKETS {
+            return Err(ConfigError::DiskBucketsTooLarge);
+        }
+        if self.disk_run_bytes < MIN_DISK_RUN_BYTES {
+            return Err(ConfigError::DiskRunBytesTooSmall);
+        }
+        Ok(())
+    }
+
+    pub fn validate_output_identity(&self, additional_inputs: &[PathBuf]) -> anyhow::Result<()> {
+        let Some(output) = FileIdentity::existing(&self.output)? else {
+            return Ok(());
+        };
+        for input in self.inputs.iter().chain(additional_inputs) {
+            if output.matches(input)? {
+                return Err(ConfigError::InputIsOutput(input.clone()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_output_path(&self) -> anyhow::Result<()> {
+        let path = &self.output;
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError::NoOutput.into());
+        }
+        if let Some(metadata) = output_metadata(path)? {
+            if !self.allow_overwrite {
+                return Err(ConfigError::OutputExists(path.clone()).into());
+            }
+            if !metadata.is_file() {
+                return Err(ConfigError::InvalidOutputFile(path.clone()).into());
+            }
+        }
+
+        let parent = output_parent(path);
+        match fs::metadata(parent) {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(ConfigError::InvalidOutputParent(parent.to_path_buf()).into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(ConfigError::InvalidOutputParent(parent.to_path_buf()).into())
+            }
+            Err(err) => Err(err).with_context(|| format!("cannot access output directory: {}", parent.display())),
+        }
     }
 
     /// Returns `true` if the token should be dropped based on its character
@@ -137,5 +211,42 @@ impl Config {
         } else {
             false
         }
+    }
+}
+
+pub(crate) fn output_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn output_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Stable equality for existing regular files, including hard links and symlink aliases.
+pub struct FileIdentity(Handle);
+
+impl FileIdentity {
+    pub fn existing(path: &Path) -> anyhow::Result<Option<Self>> {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("cannot access path: {}", path.display())),
+        };
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let handle = Handle::from_path(path)
+            .with_context(|| format!("cannot identify file: {}", path.display()))?;
+        Ok(Some(Self(handle)))
+    }
+
+    pub fn matches(&self, path: &Path) -> anyhow::Result<bool> {
+        Ok(Self::existing(path)?.is_some_and(|other| self.0 == other.0))
     }
 }

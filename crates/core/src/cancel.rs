@@ -15,6 +15,11 @@ pub trait CancelCheck: Send + Sync + 'static {
     fn is_canceled(&self) -> bool {
         false
     }
+
+    /// Enter the final publication step, where a new cancel request is too late.
+    fn begin_commit(&self) -> bool {
+        !self.is_canceled()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

@@ -1,4 +1,172 @@
-use std::io::BufRead;
+use crate::cancel::{ensure_not_canceled, CancelCheck};
+use crate::token_iter::{is_delim, TokenIter};
+use std::io::{BufRead, ErrorKind, Read};
+
+pub(crate) const IO_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TOKEN_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) enum TokenEvent<'a> {
+    Token(&'a str),
+    LineBreak,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScanOptions {
+    pub(crate) starts_file: bool,
+    pub(crate) ends_file: bool,
+    pub(crate) track_lines: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            starts_file: true,
+            ends_file: true,
+            track_lines: false,
+        }
+    }
+}
+
+pub(crate) fn scan_tokens(
+    reader: impl Read,
+    cancel: &impl CancelCheck,
+    mut visit: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    scan_token_events(reader, cancel, ScanOptions::default(), |event| {
+        if let TokenEvent::Token(token) = event {
+            visit(token)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn scan_token_events(
+    mut reader: impl Read,
+    cancel: &impl CancelCheck,
+    options: ScanOptions,
+    mut visit: impl FnMut(TokenEvent<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    let mut buffer = vec![0; IO_BUFFER_BYTES + 3];
+    let mut carry = 0;
+    let mut bytes_read = 0;
+    let mut first = true;
+    let mut skip_partial = !options.starts_file;
+    let mut pending = String::new();
+
+    let mut feed = |mut text: &str| -> anyhow::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if first {
+            first = false;
+            if options.starts_file {
+                text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            }
+        }
+        if skip_partial {
+            let Some((i, delimiter)) = text.char_indices().find(|&(_, c)| is_delim(c)) else {
+                return Ok(());
+            };
+            text = &text[i + delimiter.len_utf8()..];
+            skip_partial = false;
+        }
+
+        if options.track_lines {
+            for line in text.split_inclusive('\n') {
+                feed_tokens(line, &mut pending, &mut visit)?;
+                if line.ends_with('\n') {
+                    visit(TokenEvent::LineBreak)?;
+                }
+            }
+        } else {
+            feed_tokens(text, &mut pending, &mut visit)?;
+        }
+        Ok(())
+    };
+
+    loop {
+        ensure_not_canceled(cancel)?;
+        let read = match reader.read(&mut buffer[carry..carry + IO_BUFFER_BYTES]) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
+            if options.ends_file && carry != 0 {
+                feed("\u{fffd}")?;
+            }
+            break;
+        }
+
+        bytes_read += read as u64;
+        let end = carry + read;
+        let mut rest = &buffer[..end];
+        carry = 0;
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    feed(text)?;
+                    break;
+                }
+                Err(error) => {
+                    let (valid, invalid) = rest.split_at(error.valid_up_to());
+                    feed(std::str::from_utf8(valid).expect("validated UTF-8 prefix"))?;
+                    let Some(invalid_len) = error.error_len() else {
+                        carry = invalid.len();
+                        break;
+                    };
+                    feed("\u{fffd}")?;
+                    rest = &invalid[invalid_len..];
+                }
+            }
+        }
+        buffer.copy_within(end - carry..end, 0);
+    }
+
+    ensure_not_canceled(cancel)?;
+    if options.ends_file && !pending.is_empty() {
+        visit(TokenEvent::Token(&pending))?;
+    }
+    Ok(bytes_read)
+}
+
+fn feed_tokens(
+    text: &str,
+    pending: &mut String,
+    visit: &mut impl FnMut(TokenEvent<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    let end = text.as_ptr() as usize + text.len();
+    let is_last_fragment = |token: &str| token.as_ptr() as usize + token.len() == end;
+    let mut tokens = TokenIter::new(text);
+    let mut first = tokens.next();
+    if !pending.is_empty() {
+        if let Some(token) = first.filter(|token| token.as_ptr() == text.as_ptr()) {
+            anyhow::ensure!(
+                pending.len() + token.len() <= MAX_TOKEN_BYTES,
+                "token exceeds the {MAX_TOKEN_BYTES} byte limit"
+            );
+            pending.push_str(token);
+            if is_last_fragment(token) {
+                return Ok(());
+            }
+            first = tokens.next();
+        }
+        visit(TokenEvent::Token(pending))?;
+        pending.clear();
+    }
+
+    for token in first.into_iter().chain(tokens) {
+        if is_last_fragment(token) {
+            pending.push_str(token);
+        } else {
+            visit(TokenEvent::Token(token))?;
+        }
+    }
+    Ok(())
+}
 
 pub struct LossyLineReader<R: BufRead> {
     inner: R,

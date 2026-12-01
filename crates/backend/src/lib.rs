@@ -1,11 +1,15 @@
 use anyhow::Context;
+use dedupe_core::config::FileIdentity;
+use dedupe_core::frequency::token_frequency_top_n;
 use dedupe_core::{
-    fuzzy_dedup_inputs, set_op, token_frequency, Config, DiskAlphabeticalMode, Mode, NoCancel,
-    NoProgress, OutputOrdering, SetOp, WordChecker,
+    fuzzy_dedup_inputs, is_canceled_error, set_op, Canceled, Config, ConfigError,
+    DiskAlphabeticalMode, Mode, NoCancel, NoProgress, OutputOrdering, SetOp, WordChecker,
 };
 use dedupe_job_runner::{JobError, JobEvent, JobId, JobManager};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -13,22 +17,26 @@ const COMPATIBLE_EXTENSIONS: &[&str] = &["txt", "csv", "tsv", "log", "pdf", "epu
 
 /// Typed error for invalid user-supplied input paths.
 ///
-/// Wrapped in `anyhow::Error` by [`expand_path`] so that
-/// [`map_anyhow_to_command_error`] can `downcast_ref` without string matching.
 #[derive(Debug, thiserror::Error)]
 enum InputError {
     #[error("no compatible files found in folder: {0}")]
-    NoCompatibleFiles(String),
+    NoCompatibleFiles(PathBuf),
+    #[error("path is not a file or directory: {0}")]
+    UnsupportedPath(PathBuf),
 }
 
-fn collect_compatible_files(root: &std::path::Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    // Iterative BFS/DFS using an explicit stack — avoids stack overflow on
-    // deeply nested directory trees that would blow the call stack recursively.
+fn collect_compatible_files(
+    root: &Path,
+    is_canceled: &impl Fn() -> bool,
+) -> anyhow::Result<Vec<PathBuf>> {
     let mut dirs = vec![root.to_path_buf()];
+    let mut found = Vec::new();
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir)
+        check_discovery_canceled(is_canceled)?;
+        for entry in fs::read_dir(&dir)
             .with_context(|| format!("cannot read directory: {}", dir.display()))?
         {
+            check_discovery_canceled(is_canceled)?;
             let entry =
                 entry.with_context(|| format!("error reading entry in: {}", dir.display()))?;
             let path = entry.path();
@@ -37,34 +45,75 @@ fn collect_compatible_files(root: &std::path::Path, out: &mut Vec<PathBuf>) -> a
                 .with_context(|| format!("cannot stat: {}", path.display()))?;
             if file_type.is_dir() {
                 dirs.push(path);
-            } else if file_type.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if COMPATIBLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
-                        out.push(path);
-                    }
-                }
+            } else if file_type.is_file()
+                && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    COMPATIBLE_EXTENSIONS
+                        .iter()
+                        .any(|supported| supported.eq_ignore_ascii_case(ext))
+                })
+            {
+                found.push(path);
             }
         }
     }
-    Ok(())
+    found.sort_unstable();
+    Ok(found)
 }
 
-fn expand_path(path: PathBuf) -> anyhow::Result<Vec<PathBuf>> {
-    let meta = std::fs::metadata(&path)
-        .with_context(|| format!("cannot access path: {}", path.display()))?;
-    if meta.is_file() {
-        return Ok(vec![path]);
-    }
-    if meta.is_dir() {
-        let mut found: Vec<PathBuf> = Vec::new();
-        collect_compatible_files(&path, &mut found)?;
-        found.sort();
-        if found.is_empty() {
-            return Err(InputError::NoCompatibleFiles(path.display().to_string()).into());
+fn expand_paths(
+    paths: impl IntoIterator<Item = PathBuf>,
+    output: Option<&Path>,
+    is_canceled: &impl Fn() -> bool,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let output_identity = output.map(FileIdentity::existing).transpose()?.flatten();
+    let matches_output = |path: &Path| match &output_identity {
+        Some(output) => output.matches(path),
+        None => Ok(false),
+    };
+    let mut seen = HashSet::new();
+    let mut inputs = Vec::new();
+    let mut add_input = |path: PathBuf| -> anyhow::Result<()> {
+        let resolved = fs::canonicalize(&path)
+            .with_context(|| format!("cannot resolve input path: {}", path.display()))?;
+        if seen.insert(resolved) {
+            inputs.push(path);
         }
-        return Ok(found);
+        Ok(())
+    };
+
+    for path in paths {
+        check_discovery_canceled(is_canceled)?;
+        let metadata = fs::metadata(&path)
+            .with_context(|| format!("cannot access path: {}", path.display()))?;
+        if metadata.is_file() {
+            if matches_output(&path)? {
+                return Err(ConfigError::InputIsOutput(path).into());
+            }
+            add_input(path)?;
+        } else if metadata.is_dir() {
+            let mut found_input = false;
+            for input in collect_compatible_files(&path, is_canceled)? {
+                check_discovery_canceled(is_canceled)?;
+                if !matches_output(&input)? {
+                    found_input = true;
+                    add_input(input)?;
+                }
+            }
+            if !found_input {
+                return Err(InputError::NoCompatibleFiles(path).into());
+            }
+        } else {
+            return Err(InputError::UnsupportedPath(path).into());
+        }
     }
-    anyhow::bail!("path is not a file or directory: {}", path.display());
+    Ok(inputs)
+}
+
+fn check_discovery_canceled(is_canceled: &impl Fn() -> bool) -> anyhow::Result<()> {
+    if is_canceled() {
+        return Err(Canceled.into());
+    }
+    Ok(())
 }
 
 pub use dedupe_job_runner::JobEvent as BackendJobEvent;
@@ -94,9 +143,9 @@ pub enum ApiDiskAlphabeticalMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StartJobConfig {
-    pub inputs: Vec<String>,
-    pub output: String,
+pub struct StartJobConfig<P = String> {
+    pub inputs: Vec<P>,
+    pub output: P,
     #[serde(default)]
     pub allow_overwrite: bool,
     #[serde(default = "default_separator")]
@@ -385,23 +434,26 @@ impl BackendService {
     }
 
     pub fn start_job(&self, req: StartJobRequest) -> Result<StartJobResponse, CommandError> {
-        let allow_overwrite = req.config.allow_overwrite;
-        let cfg = req
-            .config
-            .into_core_config()
-            .map_err(map_anyhow_to_command_error)?;
-        cfg.validate().map_err(|e| CommandError {
-            category: "invalid_config".to_string(),
-            message: e.to_string(),
-            detail: None,
-        })?;
-        if !allow_overwrite && cfg.output.exists() {
-            return Err(CommandError {
-                category: "output_exists".to_string(),
-                message: format!("output file already exists: {}", cfg.output.display()),
-                detail: None,
-            });
-        }
+        self.start_job_with_paths(req.config, &|| false)
+    }
+
+    pub fn start_job_native(
+        &self,
+        config: StartJobConfig<PathBuf>,
+        is_canceled: impl Fn() -> bool,
+    ) -> Result<StartJobResponse, CommandError> {
+        self.start_job_with_paths(config, &is_canceled)
+    }
+
+    fn start_job_with_paths(
+        &self,
+        config: StartJobConfig<impl Into<PathBuf>>,
+        is_canceled: &impl Fn() -> bool,
+    ) -> Result<StartJobResponse, CommandError> {
+        let cfg = config.into_core_config(is_canceled).map_err(map_anyhow_to_command_error)?;
+        cfg.validate().map_err(|err| map_anyhow_to_command_error(err.into()))?;
+        cfg.validate_output_path().map_err(map_anyhow_to_command_error)?;
+        check_discovery_canceled(is_canceled).map_err(map_anyhow_to_command_error)?;
         let job_id = self
             .manager
             .start_job(cfg)
@@ -424,9 +476,10 @@ impl BackendService {
     }
 
     pub fn get_runtime_state(&self) -> RuntimeState {
+        let active_job_id = self.manager.active_job_id();
         RuntimeState {
-            is_running: self.manager.is_running(),
-            active_job_id: self.manager.active_job_id(),
+            is_running: active_job_id.is_some(),
+            active_job_id,
         }
     }
 
@@ -475,13 +528,8 @@ impl BackendService {
         &self,
         req: FrequencyRequest,
     ) -> Result<FrequencyResponse, CommandError> {
-        // Expand and validate inputs (identical path to into_core_config).
-        let mut inputs: Vec<std::path::PathBuf> = Vec::new();
-        for raw in req.inputs {
-            let files =
-                expand_path(std::path::PathBuf::from(raw)).map_err(map_anyhow_to_command_error)?;
-            inputs.extend(files);
-        }
+        let inputs = expand_paths(req.inputs.into_iter().map(PathBuf::from), None, &|| false)
+            .map_err(map_anyhow_to_command_error)?;
         if inputs.is_empty() {
             return Err(CommandError {
                 category: "invalid_config".to_string(),
@@ -490,8 +538,6 @@ impl BackendService {
             });
         }
 
-        // Build a minimal Config — output path intentionally left empty because
-        // token_frequency never writes a file and does not call Config::validate().
         let config = Config {
             inputs,
             trim: req.trim,
@@ -501,38 +547,24 @@ impl BackendService {
             ..Config::default()
         };
 
-        let raw = token_frequency(&config, &NoProgress, &NoCancel)
+        let result = token_frequency_top_n(&config, req.top_n, &NoProgress, &NoCancel)
             .map_err(map_anyhow_to_command_error)?;
-
-        // Derive aggregate stats before consuming the vec.
-        let unique_tokens = raw.len() as u64;
-        let tokens_seen: u64 = raw.iter().map(|(_, c)| c).sum();
-
-        let take = req.top_n.unwrap_or(usize::MAX);
-        let entries: Vec<FrequencyEntry> = raw
+        let entries = result.entries
             .into_iter()
-            .take(take)
-            .map(|(token, count)| FrequencyEntry {
-                // Box<str> → String: From<Box<str>> for String is in std.
-                token: String::from(token),
-                count,
-            })
+            .map(|(token, count)| FrequencyEntry { token: token.into(), count })
             .collect();
 
         Ok(FrequencyResponse {
             entries,
-            tokens_seen,
-            unique_tokens,
+            tokens_seen: result.tokens_seen,
+            unique_tokens: result.unique_tokens,
         })
     }
 
     pub fn run_set_op(&self, req: SetOpRequest) -> Result<SetOpResponse, CommandError> {
-        // Expand left inputs.
-        let mut left: Vec<PathBuf> = Vec::new();
-        for raw in req.left {
-            let files = expand_path(PathBuf::from(raw)).map_err(map_anyhow_to_command_error)?;
-            left.extend(files);
-        }
+        let output_path = PathBuf::from(req.output);
+        let left = expand_paths(req.left.into_iter().map(PathBuf::from), Some(&output_path), &|| false)
+            .map_err(map_anyhow_to_command_error)?;
         if left.is_empty() {
             return Err(CommandError {
                 category: "invalid_config".to_string(),
@@ -541,21 +573,8 @@ impl BackendService {
             });
         }
 
-        // Expand right inputs (allowed to be empty — Diff with empty right = identity).
-        let mut right: Vec<PathBuf> = Vec::new();
-        for raw in req.right {
-            let files = expand_path(PathBuf::from(raw)).map_err(map_anyhow_to_command_error)?;
-            right.extend(files);
-        }
-
-        let output_path = PathBuf::from(&req.output);
-        if !req.allow_overwrite && output_path.exists() {
-            return Err(CommandError {
-                category: "output_exists".to_string(),
-                message: format!("output file already exists: {}", output_path.display()),
-                detail: None,
-            });
-        }
+        let right = expand_paths(req.right.into_iter().map(PathBuf::from), Some(&output_path), &|| false)
+            .map_err(map_anyhow_to_command_error)?;
 
         let output_separator = if req.interpret_separator_escapes {
             parse_escaped_separator(&req.output_separator)
@@ -566,6 +585,7 @@ impl BackendService {
         let config = Config {
             inputs: left,
             output: output_path.clone(),
+            allow_overwrite: req.allow_overwrite,
             output_separator,
             ordering: map_ordering(req.ordering),
             trim: req.trim,
@@ -574,6 +594,7 @@ impl BackendService {
             drop_length_max: req.drop_length_max,
             ..Config::default()
         };
+        config.validate_output_path().map_err(map_anyhow_to_command_error)?;
 
         let op = match req.op {
             ApiSetOp::Diff => SetOp::Diff,
@@ -600,24 +621,13 @@ impl BackendService {
         &self,
         req: FuzzyClusterRequest,
     ) -> Result<FuzzyClusterResponse, CommandError> {
-        let mut inputs: Vec<PathBuf> = Vec::new();
-        for raw in req.inputs {
-            let files = expand_path(PathBuf::from(raw)).map_err(map_anyhow_to_command_error)?;
-            inputs.extend(files);
-        }
+        let output_path = PathBuf::from(req.output);
+        let inputs = expand_paths(req.inputs.into_iter().map(PathBuf::from), Some(&output_path), &|| false)
+            .map_err(map_anyhow_to_command_error)?;
         if inputs.is_empty() {
             return Err(CommandError {
                 category: "invalid_config".to_string(),
                 message: "no input files provided".to_string(),
-                detail: None,
-            });
-        }
-
-        let output_path = PathBuf::from(&req.output);
-        if !req.allow_overwrite && output_path.exists() {
-            return Err(CommandError {
-                category: "output_exists".to_string(),
-                message: format!("output file already exists: {}", output_path.display()),
                 detail: None,
             });
         }
@@ -631,6 +641,7 @@ impl BackendService {
         let config = Config {
             inputs,
             output: output_path.clone(),
+            allow_overwrite: req.allow_overwrite,
             output_separator,
             ordering: map_ordering(req.ordering),
             trim: req.trim,
@@ -639,6 +650,7 @@ impl BackendService {
             drop_length_max: req.drop_length_max,
             ..Config::default()
         };
+        config.validate_output_path().map_err(map_anyhow_to_command_error)?;
 
         let stats = fuzzy_dedup_inputs(&config, req.max_edit_distance, &NoProgress, &NoCancel)
             .map_err(map_anyhow_to_command_error)?;
@@ -676,7 +688,7 @@ impl BackendService {
             return Vec::new();
         }
 
-        let mut out = Vec::with_capacity(max_events);
+        let mut out = Vec::with_capacity(max_events.min(256));
         let Some(first) = self.next_event_timeout(timeout) else {
             return out;
         };
@@ -715,25 +727,20 @@ fn resolve_update_channel() -> String {
     }
 }
 
-impl StartJobConfig {
-    fn into_core_config(self) -> anyhow::Result<Config> {
+impl<P: Into<PathBuf>> StartJobConfig<P> {
+    fn into_core_config(self, is_canceled: &impl Fn() -> bool) -> anyhow::Result<Config> {
+        check_discovery_canceled(is_canceled)?;
         let output_separator = if self.interpret_separator_escapes {
             parse_escaped_separator(&self.output_separator)
         } else {
             self.output_separator
         };
 
+        let output = self.output.into();
         Ok(Config {
-            inputs: {
-                let mut expanded: Vec<PathBuf> = Vec::new();
-                for raw in self.inputs {
-                    let path = PathBuf::from(raw);
-                    let files = expand_path(path)?;
-                    expanded.extend(files);
-                }
-                expanded
-            },
-            output: PathBuf::from(self.output),
+            inputs: expand_paths(self.inputs.into_iter().map(Into::into), Some(&output), is_canceled)?,
+            output,
+            allow_overwrite: self.allow_overwrite,
             output_separator,
             mode: map_mode(self.mode),
             ordering: map_ordering(self.ordering),
@@ -782,10 +789,16 @@ fn map_disk_mode(mode: ApiDiskAlphabeticalMode) -> DiskAlphabeticalMode {
 
 fn map_anyhow_to_command_error(err: anyhow::Error) -> CommandError {
     let message = err.to_string();
-    let category = if err.downcast_ref::<JobError>().is_some() {
+    let category = if matches!(err.downcast_ref::<JobError>(), Some(JobError::Busy)) {
         "job_busy"
+    } else if matches!(err.downcast_ref::<ConfigError>(), Some(ConfigError::OutputExists(_))) {
+        "output_exists"
+    } else if err.downcast_ref::<ConfigError>().is_some() {
+        "invalid_config"
     } else if err.downcast_ref::<InputError>().is_some() {
         "invalid_config"
+    } else if is_canceled_error(&err) {
+        "canceled"
     } else {
         "runtime_error"
     };

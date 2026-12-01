@@ -1,4 +1,5 @@
 use crate::config::Mode;
+use crate::progress::{ProgressEvent, ProgressSink};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -42,6 +43,9 @@ pub struct Stats {
     pub duplicates: u64,
     pub filtered_by_length: u64,
     pub elapsed: Duration,
+    /// Time spent in the exact dedupe pipeline after extraction and planning.
+    pub core_elapsed: Duration,
+    pub output_bytes: u64,
     pub mode_effective: Option<Mode>,
     /// PDFs that failed to extract, collected as `(path, error_message)`.
     /// The job continues without them; they are surfaced as warnings in the summary.
@@ -52,4 +56,14 @@ pub struct Stats {
     /// Additional telemetry emitted when `Mode::Auto` performs a host-aware
     /// decision based on memory and workload sampling.
     pub auto_telemetry: Option<AutoDecisionTelemetry>,
+}
+
+impl Stats {
+    /// Publish exact counters even when the current phase returns an error.
+    pub(crate) fn report_counts(&self, progress: &impl ProgressSink) {
+        progress.on_event(ProgressEvent::TokensSeen(self.tokens_seen));
+        progress.on_event(ProgressEvent::UniqueTokens(self.unique_tokens));
+        progress.on_event(ProgressEvent::Duplicates(self.duplicates));
+        progress.on_event(ProgressEvent::FilteredByLength(self.filtered_by_length));
+    }
 }

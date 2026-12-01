@@ -3,13 +3,11 @@ use crate::{
     config::{Config, OutputOrdering},
     dedupe_ram::RamStore,
     progress::{ProgressEvent, ProgressSink},
-    text_line_reader::LossyLineReader,
-    token_iter::TokenIter,
+    text_line_reader::{scan_token_events, ScanOptions, TokenEvent},
     writer::OutputWriter,
 };
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufReader;
 use std::time::Instant;
 
 /// Statistics returned by [`ngram_extract`].
@@ -69,8 +67,12 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
 ) -> anyhow::Result<NgramStats> {
     anyhow::ensure!(n >= 2 && n <= 20, "n must be between 2 and 20, got {n}");
     config.validate()?;
+    config.validate_output_identity(&[])?;
+    ensure_not_canceled(cancel)?;
 
     let started = Instant::now();
+    let source = crate::rich_input_resolver::resolve_analysis_inputs(config, progress, cancel)?;
+    let config = &source.resolved_config;
     let total_files = config.inputs.len();
 
     progress.on_event(ProgressEvent::Stage("NgramExtract"));
@@ -87,8 +89,6 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
     let mut ngrams_seen: u64 = 0;
     // Sliding window — fixed capacity `n`.
     let mut window: VecDeque<Box<str>> = VecDeque::with_capacity(n);
-    // Buffer reused across reads — LossyLineReader clears it on each call.
-    let mut line = String::new();
     // Reusable string for building gram candidates without per-gram allocation.
     let mut gram_buf = String::new();
 
@@ -99,28 +99,26 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
             total: total_files,
         });
 
-        let file = File::open(path)?;
-        let mut reader = LossyLineReader::new(BufReader::new(file));
-
-        loop {
-            ensure_not_canceled(cancel)?;
-            let bytes_read = reader.read_line(&mut line)?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            for raw in TokenIter::new(&line) {
+        let options = ScanOptions {
+            track_lines: true,
+            ..ScanOptions::default()
+        };
+        scan_token_events(File::open(path)?, cancel, options, |event| {
+            let TokenEvent::Token(raw) = event else {
+                window.clear();
+                return Ok(());
+            };
                 let token = if config.trim { raw.trim() } else { raw };
 
                 // Dropped tokens break the n-gram sequence — reset the window
                 // to avoid producing grams with logical gaps.
                 if config.drop_empty && token.is_empty() {
                     window.clear();
-                    continue;
+                    return Ok(());
                 }
                 if config.should_drop_by_length(token) {
                     window.clear();
-                    continue;
+                    return Ok(());
                 }
 
                 window.push_back(token.into());
@@ -131,7 +129,7 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
                     gram_buf.clear();
                     // Reserve: sum of token lengths + (n-1) spaces.
                     let cap: usize = window.iter().map(|t| t.len()).sum::<usize>() + n - 1;
-                    gram_buf.reserve(cap.saturating_sub(gram_buf.capacity()));
+                    gram_buf.reserve(cap);
 
                     for (i, tok) in window.iter().enumerate() {
                         if i > 0 {
@@ -148,11 +146,9 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
                 if tokens_seen % 8_192 == 0 {
                     ensure_not_canceled(cancel)?;
                 }
-            }
-
-            // N-grams must not span line boundaries.
-            window.clear();
-        }
+            Ok(())
+        })?;
+        window.clear();
 
         progress.on_event(ProgressEvent::FileFinished {
             index: idx + 1,
@@ -171,11 +167,13 @@ pub fn ngram_extract<P: ProgressSink, C: CancelCheck>(
 
     // Write output.
     progress.on_event(ProgressEvent::Stage("WritingOutput"));
-    let mut writer = OutputWriter::create(&config.output, config.output_separator.clone())?;
+    ensure_not_canceled(cancel)?;
+    let mut writer = OutputWriter::for_config(config)?;
     for gram in &grams {
+        ensure_not_canceled(cancel)?;
         writer.write_token(gram)?;
     }
-    writer.finish()?;
+    writer.finish_with_cancel(cancel)?;
 
     Ok(NgramStats {
         tokens_seen,

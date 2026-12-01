@@ -1,159 +1,100 @@
 use crate::cancel::{ensure_not_canceled, CancelCheck};
-use anyhow::Context;
+use anyhow::{bail, Context};
+use quick_xml::{encoding::DecodingReader, escape::resolve_html5_entity, events::Event, Reader};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-const EPUB_WRITE_BUFFER_CAPACITY: usize = 256 * 1024;
-
-/// Returns `true` if the path has an `.epub` extension (case-insensitive).
 pub fn is_epub(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("epub"))
-        .unwrap_or(false)
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
 }
 
-/// Extracts all text from an EPUB file and writes it into a UTF-8 temporary
-/// text file.
-///
-/// Chapters are iterated in spine order.  HTML/XML tags are stripped so only
-/// plain text tokens reach the deduplication engine.
-///
-/// The caller **must keep the returned `NamedTempFile` alive** for as long as
-/// its path is in use — dropping it deletes the underlying file automatically.
+/// Extract visible XHTML and SVG spine content in reading order.
 pub fn epub_to_temp_text<C: CancelCheck>(path: &Path, cancel: &C) -> anyhow::Result<NamedTempFile> {
+    ensure_not_canceled(cancel)?;
     let mut doc = epub::doc::EpubDoc::new(path)
         .with_context(|| format!("failed to open EPUB '{}'", path.display()))?;
-
-    let mut tmp =
-        NamedTempFile::new().context("failed to create temporary file for EPUB text extraction")?;
-    let mut writer = BufWriter::with_capacity(EPUB_WRITE_BUFFER_CAPACITY, tmp.as_file_mut());
-
-    // Clone spine idrefs so we can call mutable methods on `doc` inside the loop.
-    // epub crate v2 exposes spine as Vec<SpineItem>; each item has an `idref` field.
-    let spine: Vec<String> = doc.spine.iter().map(|s| s.idref.clone()).collect();
-
-    for id in &spine {
+    let spine: Vec<_> = doc.spine.iter().map(|s| s.idref.clone()).collect();
+    let mut tmp = NamedTempFile::new().context("failed to create EPUB text temporary file")?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
+    for id in spine {
         ensure_not_canceled(cancel)?;
-        if let Some((content, _mime)) = doc.get_resource(id) {
-            let html = String::from_utf8_lossy(&content);
-            write_html_as_text(&html, &mut writer)
-                .context("failed to write EPUB chapter text to temporary file")?;
-            // Ensure a newline separates each chapter so tokens don't merge
-            // across chapter boundaries.
-            writer
-                .write_all(b"\n")
-                .context("failed to write chapter separator to temporary file")?;
+        let (content, mime) = doc.get_resource(&id)
+            .with_context(|| format!("missing EPUB spine resource '{id}' in {}", path.display()))?;
+        match mime.as_str() {
+            "application/xhtml+xml" | "text/html" | "image/svg+xml" => {
+                write_chapter(&content, &mut writer, cancel)
+                    .with_context(|| format!("reading EPUB chapter '{id}' in {}", path.display()))?;
+            }
+            _ => bail!("unsupported EPUB spine format '{mime}' for '{id}' in {}", path.display()),
         }
+        writer.write_all(b"\n")?;
     }
-
-    writer
-        .flush()
-        .context("failed to flush EPUB text temporary file")?;
+    writer.flush()?;
     drop(writer);
-
     Ok(tmp)
 }
 
-/// Strips HTML/XML tags from a string and writes only the text content.
-///
-/// Each closing `>` is replaced with a space so that words from adjacent tags
-/// (e.g. `<b>foo</b><i>bar</i>`) are not merged into a single token.
-///
-/// After tag removal, the most common named HTML/XML entities are decoded so
-/// that text like `&amp;`, `&nbsp;`, `&lt;`, etc. do not produce junk tokens
-/// (`amp`, `nbsp`, `lt`) in the deduplication output.
-fn write_html_as_text<W: Write>(html: &str, out: &mut W) -> std::io::Result<()> {
-    let mut in_tag = false;
-    let mut chars = html.chars().peekable();
+fn block(name: &str) -> bool {
+    matches!(name, "address" | "article" | "aside" | "blockquote" | "br" | "caption" |
+        "dd" | "div" | "dl" | "dt" | "figcaption" | "figure" | "footer" | "h1" | "h2" |
+        "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "nav" | "ol" |
+        "p" | "pre" | "section" | "table" | "td" | "th" | "tr" | "ul" | "text")
+}
 
-    while let Some(c) = chars.next() {
-        match c {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.write_all(b" ")?;
+fn write_chapter<C: CancelCheck>(bytes: &[u8], out: &mut impl Write, cancel: &C) -> anyhow::Result<()> {
+    let mut reader = Reader::from_reader(DecodingReader::new(bytes));
+    reader.config_mut().expand_empty_elements = true;
+    let mut buf = Vec::new();
+    let mut depth = 0;
+    let mut visible_root = None;
+    let mut hidden = None;
+    loop {
+        ensure_not_canceled(cancel)?;
+        buf.clear();
+        let visible = visible_root.is_some() && hidden.is_none();
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(tag) => {
+                depth += 1;
+                let name = tag.local_name();
+                let name = name.as_ref();
+                if visible_root.is_none() && (name == "body" || (depth == 1 && name == "svg")) {
+                    visible_root = Some(depth);
+                }
+                if hidden.is_none() && matches!(name, "head" | "script" | "style" | "template" | "metadata" | "defs" | "case") {
+                    hidden = Some(depth);
+                } else if visible && block(name) { out.write_all(b"\n")?; }
             }
-            '&' if !in_tag => write_entity_or_literal(&mut chars, out)?,
-            _ if !in_tag => write_char(out, c)?,
+            Event::End(tag) => {
+                if visible && block(tag.local_name().as_ref()) { out.write_all(b"\n")?; }
+                if hidden == Some(depth) { hidden = None; }
+                if visible_root == Some(depth) { visible_root = None; }
+                depth -= 1;
+            }
+            Event::Text(text) if visible => out.write_all(text.as_bytes())?,
+            Event::CData(text) if visible => out.write_all(text.as_bytes())?,
+            Event::GeneralRef(entity) if visible => {
+                if let Some(c) = entity.resolve_char_ref()? { write!(out, "{c}")?; }
+                else if let Some(text) = resolve_html5_entity(&entity) { out.write_all(text.as_bytes())?; }
+                else { write!(out, "&{};", &*entity)?; }
+            }
+            Event::Eof if depth != 0 => bail!("incomplete EPUB chapter"),
+            Event::Eof => break,
             _ => {}
         }
     }
     Ok(())
 }
 
-fn write_entity_or_literal<W: Write>(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    out: &mut W,
-) -> std::io::Result<()> {
-    let mut entity = String::from("&");
-    let mut complete = false;
-
-    while let Some(&next) = chars.peek() {
-        if next == ';' {
-            entity.push(next);
-            chars.next();
-            complete = true;
-            break;
-        }
-        if !(next.is_ascii_alphanumeric() || next == '#' || next == 'x' || next == 'X') {
-            break;
-        }
-        entity.push(next);
-        chars.next();
-        if entity.len() > 12 {
-            break;
-        }
-    }
-
-    let replacement = if complete {
-        match entity.as_str() {
-            "&nbsp;" => Some(" "),
-            "&lt;" => Some("<"),
-            "&gt;" => Some(">"),
-            "&quot;" => Some("\""),
-            "&apos;" => Some("'"),
-            "&amp;" => Some("&"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    match replacement {
-        Some(decoded) => out.write_all(decoded.as_bytes()),
-        None => out.write_all(entity.as_bytes()),
-    }
-}
-
-fn write_char<W: Write>(out: &mut W, c: char) -> std::io::Result<()> {
-    let mut buf = [0u8; 4];
-    out.write_all(c.encode_utf8(&mut buf).as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::write_html_as_text;
+    use super::*;
 
-    fn render(html: &str) -> String {
+    #[test]
+    fn extracts_visible_nodes_and_preserves_inline_words() {
+        let html = "<html><head><title>ignore</title></head><body><p>co<em>op</em> caf&#233;&nbsp;&amp;</p><script>ignore</script><div>next&copy;</div></body></html>";
         let mut out = Vec::new();
-        write_html_as_text(html, &mut out).expect("render html");
-        String::from_utf8(out).expect("utf8")
-    }
-
-    #[test]
-    fn strips_tags_without_merging_words() {
-        assert_eq!(render("<b>foo</b><i>bar</i>"), " foo  bar ");
-    }
-
-    #[test]
-    fn decodes_common_entities_inline() {
-        assert_eq!(render("Tom &amp; Jerry &lt;3&nbsp;"), "Tom & Jerry <3 ");
-    }
-
-    #[test]
-    fn preserves_unknown_entities_as_literal_text() {
-        assert_eq!(render("A &copy; B"), "A &copy; B");
+        write_chapter(html.as_bytes(), &mut out, &crate::NoCancel).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().split_whitespace().collect::<Vec<_>>(), ["coop", "café", "&", "next©"]);
     }
 }

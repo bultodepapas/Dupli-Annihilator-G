@@ -7,12 +7,59 @@ use dedupe_backend::{
     StartJobResponse,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::time::Duration;
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
+#[derive(Default)]
 struct AppState {
-    backend: BackendService,
+    backend: Arc<BackendService>,
+    processing: Arc<AtomicBool>,
+}
+
+struct ProcessingGuard(Arc<AtomicBool>);
+
+impl Drop for ProcessingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl AppState {
+    async fn run_background<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&BackendService) -> Result<T, CommandError> + Send + 'static,
+    ) -> Result<T, CommandError> {
+        if self.processing.swap(true, Ordering::Acquire) {
+            return Err(CommandError {
+                category: "busy".into(),
+                message: "Another desktop operation is already running.".into(),
+                detail: None,
+            });
+        }
+
+        let guard = ProcessingGuard(Arc::clone(&self.processing));
+        let backend = Arc::clone(&self.backend);
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            if backend.get_runtime_state().is_running {
+                return Err(CommandError {
+                    category: "busy".into(),
+                    message: "A deduplication job is already running.".into(),
+                    detail: None,
+                });
+            }
+            operation(&backend)
+        })
+        .await
+        .map_err(|error| CommandError {
+            category: "internal_error".into(),
+            message: "The desktop worker failed.".into(),
+            detail: Some(error.to_string()),
+        })?
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,11 +89,11 @@ struct OpenExternalUrlRequest {
 }
 
 #[tauri::command]
-fn start_job(
+async fn start_job(
     state: tauri::State<'_, AppState>,
     req: StartJobRequest,
 ) -> Result<StartJobResponse, CommandError> {
-    state.backend.start_job(req)
+    state.run_background(move |backend| backend.start_job(req)).await
 }
 
 #[tauri::command]
@@ -119,11 +166,13 @@ fn export_summary_json(req: ExportSummaryJsonRequest) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn load_wordlist_for_checker(
+async fn load_wordlist_for_checker(
     state: tauri::State<'_, AppState>,
     path: String,
 ) -> Result<LoadCheckerResponse, CommandError> {
-    state.backend.load_wordlist_for_checker(path)
+    state
+        .run_background(move |backend| backend.load_wordlist_for_checker(path))
+        .await
 }
 
 #[tauri::command]
@@ -135,27 +184,31 @@ fn check_word(
 }
 
 #[tauri::command]
-fn run_frequency_analysis(
+async fn run_frequency_analysis(
     state: tauri::State<'_, AppState>,
     req: FrequencyRequest,
 ) -> Result<FrequencyResponse, CommandError> {
-    state.backend.run_frequency_analysis(req)
+    state
+        .run_background(move |backend| backend.run_frequency_analysis(req))
+        .await
 }
 
 #[tauri::command]
-fn run_set_op(
+async fn run_set_op(
     state: tauri::State<'_, AppState>,
     req: SetOpRequest,
 ) -> Result<SetOpResponse, CommandError> {
-    state.backend.run_set_op(req)
+    state.run_background(move |backend| backend.run_set_op(req)).await
 }
 
 #[tauri::command]
-fn run_fuzzy_cluster(
+async fn run_fuzzy_cluster(
     state: tauri::State<'_, AppState>,
     req: FuzzyClusterRequest,
 ) -> Result<FuzzyClusterResponse, CommandError> {
-    state.backend.run_fuzzy_cluster(req)
+    state
+        .run_background(move |backend| backend.run_fuzzy_cluster(req))
+        .await
 }
 
 #[tauri::command]
@@ -179,9 +232,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState {
-            backend: BackendService::new(),
-        })
+        .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             start_job,
             cancel_job,

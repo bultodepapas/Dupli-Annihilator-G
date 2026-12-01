@@ -1,84 +1,79 @@
 use crate::cancel::{ensure_not_canceled, CancelCheck};
 use anyhow::Context;
-use lopdf::{encryption::DecryptionError, Document, Error as LopdfError};
-use pdf_extract::{output_doc_page, OutputError, PlainTextOutput};
-use std::io::{BufWriter, Write};
+use pdf_extract::{output_doc, Document, MediaBox, OutputDev, OutputError, PlainTextOutput, Transform};
+use std::cell::Cell;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-const PDF_WRITE_BUFFER_CAPACITY: usize = 256 * 1024;
-
-/// Returns `true` if the path has a `.pdf` extension (case-insensitive).
 pub fn is_pdf(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("pdf"))
-        .unwrap_or(false)
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
-/// Extracts all text from a PDF file and writes it into a UTF-8 temporary text file.
-///
-/// The caller **must keep the returned `NamedTempFile` alive** for as long as its
-/// path is in use — dropping it deletes the underlying file automatically.
-///
-/// # Errors
-/// Returns an error if the PDF cannot be opened, parsed, or if the temporary file
-/// cannot be created or written.
+/// The parser visits the page tree once. A shared boundary flag lets the next
+/// write insert a separator without allocating an intermediate page string.
+struct PageWriter<'a, W> {
+    output: W,
+    boundary: &'a Cell<bool>,
+}
+
+impl<W: Write> Write for PageWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.boundary.replace(false) {
+            self.output.write_all(b"\n")?;
+        }
+        self.output.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+struct TextPages<'a, C> {
+    text: PlainTextOutput<&'a mut dyn Write>,
+    boundary: &'a Cell<bool>,
+    cancel: &'a C,
+}
+
+impl<C: CancelCheck> OutputDev for TextPages<'_, C> {
+    fn begin_page(&mut self, n: u32, media: &MediaBox, art: Option<(f64, f64, f64, f64)>) -> Result<(), OutputError> {
+        if self.cancel.is_canceled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "job canceled").into());
+        }
+        self.text.begin_page(n, media, art)
+    }
+
+    fn end_page(&mut self) -> Result<(), OutputError> {
+        self.boundary.set(true);
+        self.text.end_page()
+    }
+
+    fn output_character(&mut self, transform: &Transform, width: f64, spacing: f64, size: f64, value: &str) -> Result<(), OutputError> {
+        self.text.output_character(transform, width, spacing, size, value)
+    }
+
+    fn begin_word(&mut self) -> Result<(), OutputError> { self.text.begin_word() }
+    fn end_word(&mut self) -> Result<(), OutputError> { self.text.end_word() }
+    fn end_line(&mut self) -> Result<(), OutputError> { self.text.end_line() }
+}
+
 pub fn pdf_to_temp_text<C: CancelCheck>(path: &Path, cancel: &C) -> anyhow::Result<NamedTempFile> {
     ensure_not_canceled(cancel)?;
-
-    let mut doc =
-        Document::load(path).with_context(|| format!("failed to open PDF '{}'", path.display()))?;
-    maybe_decrypt(&mut doc)
-        .with_context(|| format!("failed to decrypt PDF '{}'", path.display()))?;
-
-    let mut page_numbers: Vec<u32> = doc.get_pages().into_keys().collect();
-    page_numbers.sort_unstable();
-
-    let mut tmp =
-        NamedTempFile::new().context("failed to create temporary file for PDF text extraction")?;
-    let mut writer = BufWriter::with_capacity(PDF_WRITE_BUFFER_CAPACITY, tmp.as_file_mut());
-
-    for page_num in page_numbers {
+    let mut doc = Document::load(path).with_context(|| format!("failed to open PDF '{}'", path.display()))?;
+    if doc.is_encrypted() {
+        doc.decrypt("").with_context(|| format!("failed to decrypt PDF '{}'", path.display()))?;
+    }
+    let mut tmp = NamedTempFile::new().context("failed to create PDF text temporary file")?;
+    {
+        let boundary = Cell::new(false);
+        let mut writer = PageWriter { output: BufWriter::with_capacity(256 * 1024, tmp.as_file_mut()), boundary: &boundary };
+        let mut pages = TextPages { text: PlainTextOutput::new(&mut writer as &mut dyn Write), boundary: &boundary, cancel };
+        let result = output_doc(&doc, &mut pages);
         ensure_not_canceled(cancel)?;
-        {
-            let output_target: &mut dyn Write = &mut writer;
-            let mut output = PlainTextOutput::new(output_target);
-            output_doc_page(&doc, &mut output, page_num).with_context(|| {
-                format!(
-                    "failed to extract text from PDF '{}' page {}",
-                    path.display(),
-                    page_num
-                )
-            })?;
-        }
-        writer
-            .write_all(b"\n")
-            .context("failed to write page separator to temporary file")?;
+        result.with_context(|| format!("failed to extract PDF '{}'", path.display()))?;
+        if boundary.get() { writer.output.write_all(b"\n")?; }
+        writer.flush()?;
     }
-
-    writer
-        .flush()
-        .context("failed to flush PDF text temporary file")?;
-    drop(writer);
-
     Ok(tmp)
-}
-
-fn maybe_decrypt(doc: &mut Document) -> Result<(), OutputError> {
-    if !doc.is_encrypted() {
-        return Ok(());
-    }
-
-    if let Err(err) = doc.decrypt("") {
-        if let LopdfError::Decryption(DecryptionError::IncorrectPassword) = err {
-            eprintln!(
-                "Encrypted documents must be decrypted with a password using \
-                 {{extract_text|extract_text_from_mem|output_doc}}_encrypted"
-            );
-        }
-        return Err(OutputError::PdfError(err));
-    }
-
-    Ok(())
 }

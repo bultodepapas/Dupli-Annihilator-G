@@ -2,13 +2,20 @@ use crate::{
     cancel::{ensure_not_canceled, CancelCheck},
     config::Config,
     progress::{ProgressEvent, ProgressSink},
-    text_line_reader::LossyLineReader,
-    token_iter::TokenIter,
+    text_line_reader::scan_tokens,
 };
 use ahash::RandomState;
 use hashbrown::HashMap;
 use std::fs::File;
-use std::io::BufReader;
+
+#[derive(Debug, Default)]
+pub struct FrequencyStats {
+    pub entries: Vec<(Box<str>, u64)>,
+    pub tokens_seen: u64,
+    pub tokens_accepted: u64,
+    pub filtered_by_length: u64,
+    pub unique_tokens: u64,
+}
 
 /// Reads all inputs in `config`, tokenises them with the same rules as the
 /// deduplication engine, and returns every token together with how many times
@@ -33,10 +40,24 @@ pub fn token_frequency<P: ProgressSink, C: CancelCheck>(
     progress: &P,
     cancel: &C,
 ) -> anyhow::Result<Vec<(Box<str>, u64)>> {
+    Ok(token_frequency_top_n(config, None, progress, cancel)?.entries)
+}
+
+/// Count the complete corpus and return only the best `top_n` entries when set.
+pub fn token_frequency_top_n<P: ProgressSink, C: CancelCheck>(
+    config: &Config,
+    top_n: Option<usize>,
+    progress: &P,
+    cancel: &C,
+) -> anyhow::Result<FrequencyStats> {
+    config.validate_length_filter()?;
+    ensure_not_canceled(cancel)?;
     if config.inputs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FrequencyStats::default());
     }
 
+    let source = crate::rich_input_resolver::resolve_analysis_inputs(config, progress, cancel)?;
+    let config = &source.resolved_config;
     progress.on_event(ProgressEvent::Stage("FrequencyAnalysis"));
 
     // Same hasher strategy as RamStore / WordChecker: AHash via RandomState.
@@ -44,10 +65,7 @@ pub fn token_frequency<P: ProgressSink, C: CancelCheck>(
     // Pre-allocate roughly the same initial capacity as RamStore (engine.rs:179).
     counts.reserve(16 * 1024);
 
-    let mut tokens_seen: u64 = 0;
-    // Declared outside the file loop so the allocation is reused across files.
-    // LossyLineReader::read_line calls out.clear() on entry, so no manual reset needed.
-    let mut line = String::new();
+    let mut stats = FrequencyStats::default();
 
     for (idx, path) in config.inputs.iter().enumerate() {
         ensure_not_canceled(cancel)?;
@@ -56,48 +74,31 @@ pub fn token_frequency<P: ProgressSink, C: CancelCheck>(
             total: config.inputs.len(),
         });
 
-        let file = File::open(path)?;
-        let mut reader = LossyLineReader::new(BufReader::new(file));
-
-        loop {
-            // Per-line cancellation check (matches engine.rs pattern).
-            ensure_not_canceled(cancel)?;
-
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
+        let result = scan_tokens(File::open(path)?, cancel, |raw| {
+            stats.tokens_seen += 1;
+            if stats.tokens_seen % 8_192 == 0 {
+                ensure_not_canceled(cancel)?;
+            }
+            if stats.tokens_seen % 100_000 == 0 {
+                progress.on_event(ProgressEvent::TokensSeen(stats.tokens_seen));
             }
 
-            for raw in TokenIter::new(&line) {
-                let mut token = raw;
-
-                if config.trim {
-                    token = token.trim();
-                }
-                if config.drop_empty && token.is_empty() {
-                    continue;
-                }
-                if config.should_drop_by_length(token) {
-                    continue;
-                }
-
-                // Avoid allocating Box<str> on the hot path (existing keys).
-                // entry(token.into()) would allocate even for already-seen tokens.
-                if let Some(v) = counts.get_mut(token) {
-                    *v += 1;
-                } else {
-                    counts.insert(token.into(), 1);
-                }
-
-                tokens_seen += 1;
-                if tokens_seen % 8_192 == 0 {
-                    ensure_not_canceled(cancel)?;
-                }
-                if tokens_seen % 100_000 == 0 {
-                    progress.on_event(ProgressEvent::TokensSeen(tokens_seen));
-                }
+            let token = if config.trim { raw.trim() } else { raw };
+            if config.drop_empty && token.is_empty() {
+                return Ok(());
             }
-        }
+            if config.should_drop_by_length(token) {
+                stats.filtered_by_length += 1;
+                return Ok(());
+            }
+
+            *counts.entry_ref(token).or_insert(0) += 1;
+            stats.tokens_accepted += 1;
+            Ok(())
+        });
+        progress.on_event(ProgressEvent::TokensSeen(stats.tokens_seen));
+        progress.on_event(ProgressEvent::FilteredByLength(stats.filtered_by_length));
+        result?;
 
         progress.on_event(ProgressEvent::FileFinished {
             index: idx + 1,
@@ -105,12 +106,27 @@ pub fn token_frequency<P: ProgressSink, C: CancelCheck>(
         });
     }
 
-    let mut result: Vec<(Box<str>, u64)> = counts.into_iter().collect();
+    ensure_not_canceled(cancel)?;
+    stats.unique_tokens = counts.len() as u64;
+    let take = top_n.unwrap_or(counts.len());
+    if take == 0 {
+        return Ok(stats);
+    }
+    let mut entries: Vec<_> = counts.into_iter().collect();
     // Primary key: descending count.  Secondary: ascending token text for
     // fully deterministic output (stable sort not required; unstable is fine
     // here because the secondary key breaks all ties).
-    result.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(result)
+    let rank = |a: &(Box<str>, u64), b: &(Box<str>, u64)| {
+        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    };
+    if take < entries.len() {
+        entries.select_nth_unstable_by(take, rank);
+        entries.truncate(take);
+    }
+    entries.sort_unstable_by(rank);
+    ensure_not_canceled(cancel)?;
+    stats.entries = entries;
+    Ok(stats)
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────

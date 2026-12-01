@@ -146,6 +146,10 @@ pub(crate) fn resolve_rich_inputs<P: ProgressSink, C: CancelCheck>(
     let mut resolved_config = config.clone();
     resolved_config.inputs = resolved_inputs.into_iter().flatten().collect();
 
+    if resolved_config.inputs.is_empty() {
+        anyhow::bail!("no readable inputs: {}", failure_details(&failures));
+    }
+
     Ok(RichInputResolution {
         resolved_config,
         temp_files,
@@ -154,13 +158,28 @@ pub(crate) fn resolve_rich_inputs<P: ProgressSink, C: CancelCheck>(
     })
 }
 
+fn failure_details(failures: &[(PathBuf, String)]) -> String {
+    failures.iter().map(|(path, message)| format!("{}: {}", path.display(), message))
+        .collect::<Vec<_>>().join("; ")
+}
+
+pub(crate) fn resolve_analysis_inputs<P: ProgressSink, C: CancelCheck>(
+    config: &Config, progress: &P, cancel: &C,
+) -> anyhow::Result<RichInputResolution> {
+    let resolution = resolve_rich_inputs(config, progress, cancel)?;
+    if !resolution.failures.is_empty() {
+        anyhow::bail!("incomplete input for analysis: {}", failure_details(&resolution.failures));
+    }
+    Ok(resolution)
+}
+
 fn extract_rich_inputs<P: ProgressSink, C: CancelCheck>(
     tasks: &[RichInputTask],
     total_rich: usize,
     progress: &P,
     cancel: &C,
 ) -> anyhow::Result<Vec<RichInputOutcome>> {
-    let workers = rich_input_worker_count(total_rich);
+    let workers = rich_input_worker_count(tasks);
     let reporter = RichProgressReporter::new(total_rich, progress);
     if workers <= 1 {
         let mut outcomes = Vec::with_capacity(tasks.len());
@@ -251,7 +270,8 @@ fn process_rich_input_task<P: ProgressSink, C: CancelCheck>(
     Ok(outcome)
 }
 
-fn rich_input_worker_count(total_rich: usize) -> usize {
+fn rich_input_worker_count(tasks: &[RichInputTask]) -> usize {
+    let total_rich = tasks.len();
     if total_rich <= 1 {
         return total_rich;
     }
@@ -260,5 +280,13 @@ fn rich_input_worker_count(total_rich: usize) -> usize {
         .map(|count| count.get())
         .unwrap_or(1);
     let bounded = available.saturating_sub(1).clamp(1, MAX_RICH_INPUT_WORKERS);
-    total_rich.min(bounded)
+    // Compressed documents can expand substantially in the parsers. This is a
+    // concurrency estimate, not a bound on the memory used by one document.
+    let largest = tasks.iter().filter_map(|task| task.path.metadata().ok())
+        .map(|meta| meta.len()).max().unwrap_or(0);
+    let per_worker = largest.saturating_mul(8).max(64 * 1024 * 1024);
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let memory_workers = (system.available_memory() / 2 / per_worker).clamp(1, MAX_RICH_INPUT_WORKERS as u64);
+    total_rich.min(bounded).min(memory_workers as usize)
 }

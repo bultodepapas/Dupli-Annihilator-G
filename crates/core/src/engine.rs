@@ -1,5 +1,5 @@
 use crate::{
-    cancel::{ensure_not_canceled, CancelCheck, NoCancel},
+    cancel::{ensure_not_canceled, is_canceled_error, CancelCheck, NoCancel},
     config::{Config, DiskAlphabeticalMode, Mode, OutputOrdering},
     dedupe_ram::RamStore,
     disk::WritableBuckets,
@@ -7,24 +7,22 @@ use crate::{
     progress::{ProgressEvent, ProgressSink},
     rich_input_resolver::{resolve_rich_inputs, RichInputResolution},
     stats::{AutoDecisionTelemetry, FileStats, Stats},
-    text_line_reader::LossyLineReader,
-    token_iter::TokenIter,
+    text_line_reader::{scan_token_events, scan_tokens, ScanOptions, TokenEvent},
     writer::OutputWriter,
 };
 use ahash::RandomState;
 use hashbrown::HashSet;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const IO_BUFFER_BYTES: usize = 64 * 1024;
 const SAMPLE_PER_FILE_BYTES: u64 = 256 * 1024;
 const SAMPLE_TOTAL_BYTES: u64 = 1024 * 1024;
 const SAMPLE_MAX_FILES: usize = 4;
 const MIN_STORE_RESERVE: usize = 16 * 1024;
-const MAX_STORE_RESERVE: usize = 25_000_000;
+const MAX_STORE_RESERVE: usize = 1_000_000;
 const AUTO_HOST_SAFETY_MIN_BYTES: u64 = 1024 * 1024 * 1024;
 const AUTO_HOST_SAFETY_RATIO: f64 = 0.20;
 const AUTO_DISK_RAM_PRESSURE_RATIO: f64 = 0.70;
@@ -114,7 +112,9 @@ pub fn run_with_control<P: ProgressSink, C: CancelCheck>(
     progress: P,
     cancel: C,
 ) -> anyhow::Result<Stats> {
+    let started = Instant::now();
     config.validate()?;
+    config.validate_output_identity(&[])?;
     ensure_not_canceled(&cancel)?;
 
     let RichInputResolution {
@@ -124,8 +124,11 @@ pub fn run_with_control<P: ProgressSink, C: CancelCheck>(
         path_aliases,
     } = resolve_rich_inputs(config, &progress, &cancel)?;
 
-    let plan = plan_execution(&resolved_config, &SystemMemoryProbe);
+    progress.on_event(ProgressEvent::Stage("Planning"));
+    let plan = plan_execution(&resolved_config, &SystemMemoryProbe, &cancel)?;
+    ensure_not_canceled(&cancel)?;
     progress.on_event(ProgressEvent::ModeResolved(plan.chosen_mode));
+    let core_started = Instant::now();
     let mut stats = match plan.chosen_mode {
         Mode::Ram => run_ram(
             &resolved_config,
@@ -141,6 +144,8 @@ pub fn run_with_control<P: ProgressSink, C: CancelCheck>(
     stats.mode_effective = Some(plan.chosen_mode);
     stats.auto_telemetry = plan.auto_telemetry;
     stats.failed_pdfs = failures;
+    stats.core_elapsed = core_started.elapsed();
+    stats.elapsed = started.elapsed();
     Ok(stats)
 }
 
@@ -151,24 +156,37 @@ pub fn run_with_control<P: ProgressSink, C: CancelCheck>(
 /// extraction, inspects current host memory, and estimates the RAM cost of
 /// the dedupe set before deciding between RAM and DISK.
 pub fn effective_mode(config: &Config) -> Mode {
-    plan_execution(config, &SystemMemoryProbe).chosen_mode
+    if config.mode == Mode::Auto {
+        plan_execution(config, &SystemMemoryProbe, &NoCancel)
+            .map(|plan| plan.chosen_mode)
+            .unwrap_or(Mode::Disk)
+    } else {
+        config.mode
+    }
 }
 
-fn plan_execution(config: &Config, probe: &impl MemoryProbe) -> ExecutionPlan {
-    let sample = sample_workload(config);
+fn plan_execution(
+    config: &Config,
+    probe: &impl MemoryProbe,
+    cancel: &impl CancelCheck,
+) -> anyhow::Result<ExecutionPlan> {
+    if config.mode == Mode::Disk {
+        return Ok(ExecutionPlan {
+            chosen_mode: Mode::Disk,
+            reserve_hint: 0,
+            auto_telemetry: None,
+        });
+    }
+    let sample = sample_workload(config, cancel)?;
     let reserve_hint = sample.reserve_hint.max(MIN_STORE_RESERVE);
 
-    match config.mode {
+    Ok(match config.mode {
         Mode::Ram => ExecutionPlan {
             chosen_mode: Mode::Ram,
             reserve_hint,
             auto_telemetry: None,
         },
-        Mode::Disk => ExecutionPlan {
-            chosen_mode: Mode::Disk,
-            reserve_hint,
-            auto_telemetry: None,
-        },
+        Mode::Disk => unreachable!(),
         Mode::Auto => {
             let (chosen_mode, telemetry) = decide_auto_mode(config, &sample, probe.snapshot());
             ExecutionPlan {
@@ -177,68 +195,113 @@ fn plan_execution(config: &Config, probe: &impl MemoryProbe) -> ExecutionPlan {
                 auto_telemetry: Some(telemetry),
             }
         }
-    }
+    })
 }
 
-fn sample_workload(config: &Config) -> WorkloadSample {
-    let total_input_bytes = total_input_bytes(config);
+fn sample_workload(config: &Config, cancel: &impl CancelCheck) -> anyhow::Result<WorkloadSample> {
+    let mut files = Vec::with_capacity(config.inputs.len());
+    for path in &config.inputs {
+        ensure_not_canceled(cancel)?;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            if metadata.is_file() && metadata.len() > 0 {
+                files.push((path, metadata.len()));
+            }
+        }
+    }
+    let total_input_bytes = files.iter().map(|(_, bytes)| bytes).sum::<u64>();
     let mut sampled = WorkloadSample::empty(total_input_bytes);
     let mut sampled_token_bytes: u64 = 0;
     let mut seen: HashSet<Box<str>, RandomState> = HashSet::with_hasher(RandomState::new());
     let mut remaining_total = SAMPLE_TOTAL_BYTES;
 
-    for path in config.inputs.iter().take(SAMPLE_MAX_FILES) {
-        if remaining_total == 0 {
-            break;
+    // Choose files across the byte footprint, so a run of small prefixes cannot
+    // fill all sample slots ahead of a much larger file.
+    let selected = if files.len() <= SAMPLE_MAX_FILES {
+        files
+    } else {
+        let mut selected = Vec::with_capacity(SAMPLE_MAX_FILES);
+        let mut cumulative: u128 = 0;
+        let mut quantile = 0;
+        for (path, size) in files {
+            cumulative += u128::from(size);
+            let previous_quantile = quantile;
+            while quantile < SAMPLE_MAX_FILES
+                && cumulative * (2 * SAMPLE_MAX_FILES) as u128
+                    > u128::from(total_input_bytes) * (2 * quantile + 1) as u128
+            {
+                quantile += 1;
+            }
+            if quantile > previous_quantile {
+                selected.push((path, size));
+            }
         }
+        selected
+    };
 
-        let file = match File::open(path) {
+    let per_file_budget = if selected.is_empty() {
+        SAMPLE_PER_FILE_BYTES
+    } else {
+        SAMPLE_PER_FILE_BYTES.min(SAMPLE_TOTAL_BYTES / selected.len() as u64)
+    };
+    for (path, size) in selected {
+        ensure_not_canceled(cancel)?;
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(_) => continue,
         };
 
-        let mut reader = LossyLineReader::new(BufReader::with_capacity(IO_BUFFER_BYTES, file));
-        let mut line = String::new();
-        let mut sampled_from_file = 0u64;
-        let per_file_limit = SAMPLE_PER_FILE_BYTES.min(remaining_total);
-
-        loop {
-            if sampled_from_file >= per_file_limit || remaining_total == 0 {
-                break;
+        let budget = per_file_budget.min(remaining_total);
+        let window_size = budget / 3;
+        let windows = if size <= budget || window_size == 0 {
+            vec![(0, size.min(budget))]
+        } else {
+            vec![
+                (0, window_size),
+                ((size - window_size) / 2, window_size),
+                (size - window_size, window_size),
+            ]
+        };
+        for (offset, length) in windows {
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
             }
-
-            let n = match reader.read_line(&mut line) {
-                Ok(n) => n,
-                Err(_) => break,
+            let options = ScanOptions {
+                starts_file: offset == 0,
+                ends_file: offset + length == size,
+                track_lines: false,
             };
-            if n == 0 {
-                break;
-            }
-
-            let line_bytes = n as u64;
-            sampled_from_file = sampled_from_file.saturating_add(line_bytes);
-            sampled.sampled_bytes = sampled.sampled_bytes.saturating_add(line_bytes);
-            remaining_total = remaining_total.saturating_sub(line_bytes);
-
-            for raw in TokenIter::new(&line) {
+            let result = scan_token_events((&mut file).take(length), cancel, options, |event| {
+                let TokenEvent::Token(raw) = event else {
+                    return Ok(());
+                };
                 let mut token = raw;
                 if config.trim {
                     token = token.trim();
                 }
                 if config.drop_empty && token.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 if config.should_drop_by_length(token) {
-                    continue;
+                    return Ok(());
                 }
 
                 sampled.sample_tokens += 1;
                 sampled_token_bytes += token.len() as u64;
-                if seen.insert(token.into()) {
-                    sampled.sample_unique_tokens += 1;
-                } else {
+                if seen.contains(token) {
                     sampled.sample_duplicate_tokens += 1;
+                } else {
+                    seen.insert(token.into());
+                    sampled.sample_unique_tokens += 1;
                 }
+                Ok(())
+            });
+            match result {
+                Ok(bytes) => {
+                    sampled.sampled_bytes += bytes;
+                    remaining_total -= bytes;
+                }
+                Err(error) if is_canceled_error(&error) => return Err(error),
+                Err(_) => break,
             }
         }
     }
@@ -256,18 +319,9 @@ fn sample_workload(config: &Config) -> WorkloadSample {
 
     let estimated_total_tokens = estimate_total_tokens(&sampled);
     let estimated_unique_tokens =
-        (estimated_total_tokens * sampled.sample_unique_ratio).ceil() as usize;
+        (estimated_total_tokens * sampled.sample_unique_ratio * 0.25).ceil() as usize;
     sampled.reserve_hint = estimated_unique_tokens.clamp(MIN_STORE_RESERVE, MAX_STORE_RESERVE);
-    sampled
-}
-
-fn total_input_bytes(config: &Config) -> u64 {
-    config
-        .inputs
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum()
+    Ok(sampled)
 }
 
 fn estimate_total_tokens(sample: &WorkloadSample) -> f64 {
@@ -366,7 +420,6 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
     path_aliases: &HashMap<PathBuf, PathBuf>,
     reserve_hint: usize,
 ) -> anyhow::Result<Stats> {
-    let started = Instant::now();
     progress.on_event(ProgressEvent::Stage("Tokenizing"));
 
     let mut store = match config.ordering {
@@ -399,17 +452,7 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
         let mut pf_filtered: u64 = 0;
 
         let file = File::open(path)?;
-        let mut reader = LossyLineReader::new(BufReader::with_capacity(IO_BUFFER_BYTES, file));
-        let mut line = String::new();
-
-        loop {
-            ensure_not_canceled(cancel)?;
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-
-            for raw in TokenIter::new(&line) {
+        let result = scan_tokens(file, cancel, |raw| {
                 stats.tokens_seen += 1;
                 pf_tokens_seen += 1;
                 if stats.tokens_seen % 8_192 == 0 {
@@ -424,7 +467,7 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
                     token = token.trim();
                 }
                 if config.drop_empty && token.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 if config.should_drop_by_length(token) {
                     stats.filtered_by_length += 1;
@@ -433,7 +476,7 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
                         progress
                             .on_event(ProgressEvent::FilteredByLength(stats.filtered_by_length));
                     }
-                    continue;
+                    return Ok(());
                 }
 
                 if store.insert(token) {
@@ -449,8 +492,10 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
                         progress.on_event(ProgressEvent::Duplicates(stats.duplicates));
                     }
                 }
-            }
-        }
+                Ok(())
+        });
+        stats.report_counts(progress);
+        result?;
 
         if let Some(ref mut per_file) = stats.per_file {
             let display_path = path_aliases
@@ -475,24 +520,40 @@ fn run_ram<P: ProgressSink, C: CancelCheck>(
     }
 
     ensure_not_canceled(cancel)?;
-    let mut tokens = store.into_tokens();
-    if matches!(config.ordering, OutputOrdering::Alphabetical) {
+    let tokens = if matches!(config.ordering, OutputOrdering::Alphabetical) {
         progress.on_event(ProgressEvent::Stage("Sorting"));
+        let mut tokens = store.into_tokens();
         tokens.sort_unstable();
-    }
+        EitherTokens::Sorted(tokens)
+    } else {
+        EitherTokens::Unsorted(store)
+    };
 
-    ensure_not_canceled(cancel)?;
     progress.on_event(ProgressEvent::Stage("WritingOutput"));
-    let mut out = OutputWriter::create(&config.output, config.output_separator.clone())?;
-    for token in tokens {
+    ensure_not_canceled(cancel)?;
+    let mut out = OutputWriter::for_config(config)?;
+    let mut write = |token: &str| -> anyhow::Result<()> {
         ensure_not_canceled(cancel)?;
-        out.write_token(&token)?;
+        out.write_token(token)?;
+        Ok(())
+    };
+    match tokens {
+        EitherTokens::Sorted(tokens) => {
+            for token in tokens {
+                write(&token)?;
+            }
+        }
+        EitherTokens::Unsorted(store) => store.try_for_each(write)?,
     }
-    out.finish()?;
+    stats.output_bytes = out.finish_with_cancel(cancel)?;
 
     progress.on_event(ProgressEvent::Stage("Finalizing"));
-    stats.elapsed = started.elapsed();
     Ok(stats)
+}
+
+enum EitherTokens {
+    Sorted(Vec<Box<str>>),
+    Unsorted(RamStore),
 }
 
 fn run_disk<P: ProgressSink, C: CancelCheck>(
@@ -500,7 +561,6 @@ fn run_disk<P: ProgressSink, C: CancelCheck>(
     progress: &P,
     cancel: &C,
 ) -> anyhow::Result<Stats> {
-    let started = Instant::now();
     let mut stats = Stats {
         files: config.inputs.len(),
         ..Default::default()
@@ -525,7 +585,6 @@ fn run_disk<P: ProgressSink, C: CancelCheck>(
     }
 
     progress.on_event(ProgressEvent::Stage("Finalizing"));
-    stats.elapsed = started.elapsed();
     Ok(stats)
 }
 
@@ -535,7 +594,7 @@ mod tests {
         decide_auto_mode, sample_workload, MemorySnapshot, WorkloadSample,
         AUTO_LOW_MEMORY_INPUT_BYTES,
     };
-    use crate::config::{Config, DiskAlphabeticalMode, Mode, OutputOrdering};
+    use crate::{config::{Config, DiskAlphabeticalMode, Mode, OutputOrdering}, NoCancel};
     use std::fs;
 
     fn make_cfg(inputs: Vec<std::path::PathBuf>) -> Config {
@@ -543,6 +602,7 @@ mod tests {
             inputs,
             output: std::env::temp_dir().join("dedupe-auto-test-out.txt"),
             output_separator: "\n".to_string(),
+            allow_overwrite: true,
             mode: Mode::Auto,
             ordering: OutputOrdering::PreserveFirstSeen,
             trim: true,
@@ -665,7 +725,7 @@ mod tests {
         cfg.drop_length_min = Some(1);
         cfg.drop_length_max = Some(1);
 
-        let sample = sample_workload(&cfg);
+        let sample = sample_workload(&cfg, &NoCancel).expect("sample workload");
         assert_eq!(sample.sample_tokens, 2);
         assert_eq!(sample.sample_unique_tokens, 2);
         assert_eq!(sample.sample_duplicate_tokens, 0);

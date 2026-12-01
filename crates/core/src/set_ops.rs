@@ -4,14 +4,12 @@ use crate::{
     dedupe_ram::RamStore,
     progress::{ProgressEvent, ProgressSink},
     stats::Stats,
-    text_line_reader::LossyLineReader,
-    token_iter::TokenIter,
+    text_line_reader::scan_tokens,
     writer::OutputWriter,
 };
 use ahash::RandomState;
 use hashbrown::HashSet;
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -77,9 +75,19 @@ pub fn set_op<P: ProgressSink, C: CancelCheck>(
     cancel: &C,
 ) -> anyhow::Result<Stats> {
     config.validate()?;
+    config.validate_output_identity(right)?;
     ensure_not_canceled(cancel)?;
 
+    let source = crate::rich_input_resolver::resolve_analysis_inputs(config, progress, cancel)?;
+    let right_config = Config {
+        inputs: right.to_vec(),
+        ..config.clone()
+    };
+    let right_source =
+        crate::rich_input_resolver::resolve_analysis_inputs(&right_config, progress, cancel)?;
+    let config = &source.resolved_config;
     let left = &config.inputs;
+    let right = &right_source.resolved_config.inputs;
     let total_files = left.len() + right.len();
     let started = Instant::now();
     let mut stats = Stats {
@@ -175,12 +183,13 @@ pub fn set_op<P: ProgressSink, C: CancelCheck>(
     // ── Write output ──────────────────────────────────────────────────────────
     ensure_not_canceled(cancel)?;
     progress.on_event(ProgressEvent::Stage("WritingOutput"));
-    let mut out = OutputWriter::create(&config.output, config.output_separator.clone())?;
+    ensure_not_canceled(cancel)?;
+    let mut out = OutputWriter::for_config(config)?;
     for token in &result {
         ensure_not_canceled(cancel)?;
         out.write_token(token)?;
     }
-    out.finish()?;
+    stats.output_bytes = out.finish_with_cancel(cancel)?;
 
     progress.on_event(ProgressEvent::Stage("Finalizing"));
     stats.unique_tokens = result.len() as u64;
@@ -197,9 +206,6 @@ pub fn set_op<P: ProgressSink, C: CancelCheck>(
 /// file `i` in `paths` emits
 /// `FileStarted { index: index_offset + i + 1, total: total_files }`.
 ///
-/// `line` allocation is declared outside the file loop so it is reused across
-/// files (same optimisation as in `engine.rs`).
-///
 /// Returns `(tokens_seen, duplicates_within_store, filtered_by_length)`.
 fn scan_into_store<P: ProgressSink, C: CancelCheck>(
     paths: &[PathBuf],
@@ -213,7 +219,6 @@ fn scan_into_store<P: ProgressSink, C: CancelCheck>(
     let mut tokens_seen: u64 = 0;
     let mut duplicates: u64 = 0;
     let mut filtered: u64 = 0;
-    let mut line = String::new();
 
     for (i, path) in paths.iter().enumerate() {
         ensure_not_canceled(cancel)?;
@@ -222,17 +227,7 @@ fn scan_into_store<P: ProgressSink, C: CancelCheck>(
             total: total_files,
         });
 
-        let file = File::open(path)?;
-        let mut reader = LossyLineReader::new(BufReader::new(file));
-
-        loop {
-            ensure_not_canceled(cancel)?;
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-
-            for raw in TokenIter::new(&line) {
+        scan_tokens(File::open(path)?, cancel, |raw| {
                 tokens_seen += 1;
                 if tokens_seen % 8_192 == 0 {
                     ensure_not_canceled(cancel)?;
@@ -246,14 +241,14 @@ fn scan_into_store<P: ProgressSink, C: CancelCheck>(
                     token = token.trim();
                 }
                 if config.drop_empty && token.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 if config.should_drop_by_length(token) {
                     filtered += 1;
                     if filtered % 100_000 == 0 {
                         progress.on_event(ProgressEvent::FilteredByLength(filtered));
                     }
-                    continue;
+                    return Ok(());
                 }
 
                 if store.insert(token) {
@@ -265,8 +260,8 @@ fn scan_into_store<P: ProgressSink, C: CancelCheck>(
                         progress.on_event(ProgressEvent::Duplicates(duplicates));
                     }
                 }
-            }
-        }
+            Ok(())
+        })?;
 
         progress.on_event(ProgressEvent::FileFinished {
             index: index_offset + i + 1,
@@ -299,7 +294,6 @@ fn scan_into_membership_set<P: ProgressSink, C: CancelCheck>(
     let mut tokens_seen: u64 = 0;
     let mut duplicates: u64 = 0;
     let mut filtered: u64 = 0;
-    let mut line = String::new();
 
     for (i, path) in paths.iter().enumerate() {
         ensure_not_canceled(cancel)?;
@@ -308,17 +302,7 @@ fn scan_into_membership_set<P: ProgressSink, C: CancelCheck>(
             total: total_files,
         });
 
-        let file = File::open(path)?;
-        let mut reader = LossyLineReader::new(BufReader::new(file));
-
-        loop {
-            ensure_not_canceled(cancel)?;
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-
-            for raw in TokenIter::new(&line) {
+        scan_tokens(File::open(path)?, cancel, |raw| {
                 tokens_seen += 1;
                 if tokens_seen % 8_192 == 0 {
                     ensure_not_canceled(cancel)?;
@@ -332,11 +316,11 @@ fn scan_into_membership_set<P: ProgressSink, C: CancelCheck>(
                     token = token.trim();
                 }
                 if config.drop_empty && token.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 if config.should_drop_by_length(token) {
                     filtered += 1;
-                    continue;
+                    return Ok(());
                 }
 
                 // Avoid allocating Box<str> for already-seen tokens (same
@@ -346,8 +330,8 @@ fn scan_into_membership_set<P: ProgressSink, C: CancelCheck>(
                 } else {
                     set.insert(token.into());
                 }
-            }
-        }
+            Ok(())
+        })?;
 
         progress.on_event(ProgressEvent::FileFinished {
             index: index_offset + i + 1,

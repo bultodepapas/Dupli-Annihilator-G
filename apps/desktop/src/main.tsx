@@ -1,9 +1,10 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { check } from "@tauri-apps/plugin-updater";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { isSupportedLocale, type I18nKey, type Locale, supportedLocales, t } from "./i18n";
 import "./styles.css";
 
@@ -48,6 +49,40 @@ type EmittedEvent = {
   payload: Record<string, unknown>;
 };
 
+function commandErrorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
+    return error.message;
+  }
+  return String(error);
+}
+
+function commandErrorHasCategory(error: unknown, category: string): boolean {
+  return !!error && typeof error === "object" && "category" in error && error.category === category;
+}
+
+async function runWithOverwrite<T>(
+  path: string,
+  allowOverwrite: boolean,
+  locale: Locale,
+  run: (allowOverwrite: boolean) => Promise<T>,
+): Promise<T | undefined> {
+  try {
+    return await run(allowOverwrite);
+  } catch (error) {
+    if (allowOverwrite || !commandErrorHasCategory(error, "output_exists")) throw error;
+    const confirmed = await confirm(t(locale, "confirm.overwrite.body", { path }), {
+      title: t(locale, "confirm.overwrite.title"),
+      kind: "warning",
+    });
+    return confirmed ? run(true) : undefined;
+  }
+}
+
+function closeUpdate(update: Update | null): void {
+  if (update) void update.close().catch(() => null);
+}
+
 type ProgressSnapshot = {
   stage: string;
   filesDone: number;
@@ -73,6 +108,7 @@ type FileStatsSnapshot = {
 };
 
 type RunSummary = {
+  raw: Record<string, unknown>;
   jobId: number;
   status: "success" | "error" | "canceled";
   startedAt: string;
@@ -196,71 +232,63 @@ const SEPARATOR_PRESETS: SeparatorPreset[] = [
   { label: "|", value: "|", raw: true },
 ];
 
-// Stable request object — avoids allocating a new object on every poll tick.
-// timeoutMs: 0 — next_events is a blocking Tauri command (recv_timeout on an mpsc Receiver).
-// A non-zero timeout blocks a thread for that duration, which delays native dialog IPC calls
-// (open/save dialogs) queued behind it. With 0ms the poll returns immediately via try_recv()
-// semantics; the 300ms JS interval provides sufficient pacing with no perceptible event latency.
 const NEXT_EVENTS_REQ = { req: { maxEvents: 64, timeoutMs: 0 } } as const;
 
 // ─── Job state management ─────────────────────────────────────────────────────
 
 type JobState = {
   runStatus: RunStatus;
-  activeJobId: number | null;
+  jobId: number | null;
   progress: ProgressSnapshot;
   message: string;
   lastSummary: RunSummary | null;
 };
 
 type JobAction =
-  | { type: "job_starting"; message: string }
-  | { type: "job_invoke_ok"; jobId: number }
+  | { type: "job_invoke_ok"; jobId: number; message: string }
   | { type: "job_invoke_err"; message: string }
-  | { type: "event_job_started"; jobId: number | null; message: string }
-  | { type: "event_progress"; snapshot: Partial<ProgressSnapshot> }
-  | { type: "event_stage"; stage: string }
-  | { type: "event_done"; message: string }
-  | { type: "event_error"; message: string }
-  | { type: "event_canceled"; message: string }
-  | { type: "event_summary"; summary: RunSummary; message: string }
+  | { type: "event_job_started"; jobId: number; message: string }
+  | { type: "event_progress"; jobId: number; snapshot: Partial<ProgressSnapshot> }
+  | { type: "event_stage"; jobId: number; stage: string }
+  | { type: "event_finished"; jobId: number; runStatus: "done" | "error" | "canceled"; message: string }
+  | { type: "event_summary"; jobId: number; summary: RunSummary }
   | { type: "set_message"; message: string }
   | { type: "reset_summary" }
-  | { type: "sync_runtime"; isRunning: boolean; activeJobId: number | null };
+  | { type: "reset_job"; message: string }
+  | { type: "sync_runtime"; activeJobId: number };
 
 const INITIAL_JOB_STATE: JobState = {
   runStatus: "idle",
-  activeJobId: null,
+  jobId: null,
   progress: EMPTY_PROGRESS,
   message: t(INITIAL_LOCALE, "message.idle"),
   lastSummary: null,
 };
 
 function jobReducer(state: JobState, action: JobAction): JobState {
+  if ("jobId" in action && action.type !== "job_invoke_ok" && action.jobId !== state.jobId) {
+    return state;
+  }
+
   switch (action.type) {
-    case "job_starting":
+    case "job_invoke_ok":
       return {
-        ...state,
         runStatus: "running",
-        activeJobId: null,
+        jobId: action.jobId,
         progress: EMPTY_PROGRESS,
         message: action.message,
         lastSummary: null,
       };
-    case "job_invoke_ok":
-      return { ...state, activeJobId: action.jobId };
     case "job_invoke_err":
-      return { ...state, runStatus: "error", activeJobId: null, message: action.message };
+      return { ...state, runStatus: state.runStatus === "running" ? "running" : "error", message: action.message };
     case "event_job_started":
-      return {
-        ...state,
-        runStatus: "running",
-        activeJobId: action.jobId ?? state.activeJobId,
-        message: action.message,
-      };
+      return state.runStatus === "running" ? { ...state, message: action.message } : state;
     case "event_progress":
-      return { ...state, progress: { ...state.progress, ...action.snapshot } };
+      return state.runStatus === "running"
+        ? { ...state, progress: { ...state.progress, ...action.snapshot } }
+        : state;
     case "event_stage":
+      if (state.runStatus !== "running") return state;
       return {
         ...state,
         progress: {
@@ -271,24 +299,20 @@ function jobReducer(state: JobState, action: JobAction): JobState {
           currentInputPath: null,
         },
       };
-    case "event_done":
-      return { ...state, runStatus: "done", activeJobId: null, message: action.message };
-    case "event_error":
-      return { ...state, runStatus: "error", activeJobId: null, message: action.message };
-    case "event_canceled":
-      return { ...state, runStatus: "canceled", activeJobId: null, message: action.message };
+    case "event_finished":
+      return { ...state, runStatus: action.runStatus, message: action.message };
     case "event_summary":
-      return { ...state, lastSummary: action.summary, message: action.message };
+      return { ...state, lastSummary: action.summary };
     case "set_message":
       return { ...state, message: action.message };
     case "reset_summary":
       return { ...state, lastSummary: null };
+    case "reset_job":
+      return { ...INITIAL_JOB_STATE, message: action.message };
     case "sync_runtime":
-      return {
-        ...state,
-        runStatus: action.isRunning ? "running" : "idle",
-        activeJobId: action.activeJobId,
-      };
+      return state.jobId === null
+        ? { ...state, runStatus: "running", jobId: action.activeJobId }
+        : state;
     default:
       return state;
   }
@@ -371,64 +395,6 @@ function escapeControlChars(input: string): string {
     .replace(/\f/g, "\\f");
 }
 
-function normalizeDroppedPath(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  if (trimmed.startsWith("file://")) {
-    try {
-      const url = new URL(trimmed);
-      const decoded = decodeURIComponent(url.pathname);
-      if (/^\/[a-zA-Z]:/.test(decoded)) {
-        return decoded.slice(1).replace(/\//g, "\\");
-      }
-      return decoded;
-    } catch {
-      return null;
-    }
-  }
-
-  return trimmed;
-}
-
-function extractDroppedPaths(event: React.DragEvent<HTMLElement>): string[] {
-  const out: string[] = [];
-  const files = Array.from(event.dataTransfer.files);
-  for (const file of files) {
-    const candidate = (file as File & { path?: string }).path;
-    if (candidate && candidate.trim().length > 0) {
-      out.push(candidate.trim());
-    }
-  }
-
-  const uriList = event.dataTransfer.getData("text/uri-list");
-  if (uriList) {
-    for (const line of uriList.split(/\r?\n/)) {
-      if (!line || line.startsWith("#")) {
-        continue;
-      }
-      const normalized = normalizeDroppedPath(line);
-      if (normalized) {
-        out.push(normalized);
-      }
-    }
-  }
-
-  const plain = event.dataTransfer.getData("text/plain");
-  if (plain) {
-    for (const line of plain.split(/\r?\n/)) {
-      const normalized = normalizeDroppedPath(line);
-      if (normalized) {
-        out.push(normalized);
-      }
-    }
-  }
-
-  return Array.from(new Set(out));
-}
-
 function asNumber(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -455,6 +421,7 @@ function parseRunSummary(raw: Record<string, unknown>): RunSummary | null {
     : null;
 
   return {
+    raw,
     jobId: asNumber(raw.job_id),
     status,
     startedAt: asString(raw.started_at),
@@ -543,13 +510,17 @@ function formatElapsed(elapsedMs: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${tenths}`;
 }
 
-function computeProgressPercent(progress: ProgressSnapshot): number {
-  const isExtracting = progress.stage === "ExtractingText" && progress.stageItemsTotal > 0;
-  return isExtracting
-    ? Math.min(100, (progress.stageItemsDone / progress.stageItemsTotal) * 100)
-    : progress.filesTotal > 0
-      ? Math.min(100, (progress.filesDone / progress.filesTotal) * 100)
-      : 0;
+function computeProgressPercent(progress: ProgressSnapshot, runStatus: RunStatus): number | null {
+  if (runStatus === "done") return 100;
+  if (progress.stageItemsTotal > 0) {
+    return Math.min(99, (progress.stageItemsDone / progress.stageItemsTotal) * 100);
+  }
+  if (progress.stage === "Tokenizing" || progress.stage === "PartitioningBuckets") {
+    return progress.filesTotal > 0
+      ? Math.min(99, (progress.filesDone / progress.filesTotal) * 100)
+      : null;
+  }
+  return null;
 }
 
 function stageLabelKey(stage: string): I18nKey | null {
@@ -792,7 +763,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
   isFocusMode,
   tr,
 }: TelemetryFooterProps) {
-  const progressPercent = computeProgressPercent(progress);
+  const progressPercent = computeProgressPercent(progress, runStatus);
 
   if (isFocusMode) {
     const primaryMetrics = [
@@ -827,11 +798,19 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
             ))}
           </div>
 
-          <div className="telemetry-progress-meta">
-            <span>{Math.round(progressPercent)}%</span>
-          </div>
-          <div className="bar-wrap telemetry-focus-bar">
-            <div className="bar" style={{ width: `${progressPercent}%` }} />
+          {progressPercent !== null ? (
+            <div className="telemetry-progress-meta"><span>{Math.round(progressPercent)}%</span></div>
+          ) : null}
+          <div
+            className="bar-wrap telemetry-focus-bar"
+            role="progressbar"
+            aria-label={formatStageLabel(progress.stage, tr)}
+            aria-valuenow={progressPercent === null ? undefined : Math.round(progressPercent)}
+          >
+            <div
+              className={`bar${progressPercent === null ? " bar-indeterminate" : ""}`}
+              style={progressPercent === null ? undefined : { width: `${progressPercent}%` }}
+            />
           </div>
 
           <div className="telemetry-secondary-grid">
@@ -845,7 +824,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
 
           {progress.currentInputPath ? (
             <p className="telemetry-current-input" title={progress.currentInputPath}>
-              <span>{tr("metric.current_input")}:</span> <code>{progress.currentInputPath}</code>
+              <span>{tr("metric.current_input")}:</span> <code dir="ltr">{progress.currentInputPath}</code>
             </p>
           ) : null}
         </div>
@@ -864,7 +843,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
         </div>
       ) : null}
       <div className="bar-wrap">
-        <div className="bar" style={{ width: `${progressPercent}%` }} />
+        <div className="bar" style={{ width: `${progressPercent ?? 0}%` }} />
       </div>
       <div className="metrics">
         <div>
@@ -899,7 +878,7 @@ const TelemetryFooter = React.memo(function TelemetryFooter({
       </div>
       {progress.currentInputPath ? (
         <p className="message">
-          {tr("metric.current_input")}: {progress.currentInputPath}
+          {tr("metric.current_input")}: <bdi dir="ltr">{progress.currentInputPath}</bdi>
         </p>
       ) : null}
       <p className="message">{message}</p>
@@ -1044,6 +1023,7 @@ const UpdateBanner = React.memo(function UpdateBanner({
 
 type SummaryScreenProps = {
   summary: RunSummary;
+  message: string;
   summaryBadge: { text: string; cls: string };
   summaryTopStages: Array<[string, number]>;
   summaryStageRows: Array<[string, number]>;
@@ -1061,6 +1041,7 @@ type SummaryScreenProps = {
 
 const SummaryScreen = React.memo(function SummaryScreen({
   summary,
+  message,
   summaryBadge,
   summaryTopStages,
   summaryStageRows,
@@ -1133,7 +1114,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
             <h4>{tr("summary.section.output")}</h4>
             <div className="summary-meta-grid">
               <div>{tr("summary.metric.output_path")}</div>
-              <code>{summary.outputPath || "-"}</code>
+              <code dir="ltr">{summary.outputPath || "-"}</code>
               <div>{tr("summary.metric.output_bytes")}</div>
               <div>{formatBytes(summary.outputBytes)}</div>
               <div>{tr("summary.metric.separator")}</div>
@@ -1244,7 +1225,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
                     {summary.perFile.map((f) => (
                       <tr key={f.path} style={{ borderTop: "1px solid rgba(255,255,255,0.07)" }}>
                         <td style={{ padding: "0.3rem 0.5rem", wordBreak: "break-all" }}>
-                          <code>{f.path.split(/[\\/]/).pop() ?? f.path}</code>
+                          <code dir="auto">{f.path.split(/[\\/]/).pop() ?? f.path}</code>
                         </td>
                         <td style={{ textAlign: "right", padding: "0.3rem 0.5rem" }}>
                           {f.fileBytes !== null ? formatBytes(f.fileBytes) : "—"}
@@ -1268,6 +1249,7 @@ const SummaryScreen = React.memo(function SummaryScreen({
       </div>
 
       <footer className="card summary-footer">
+        <p className="message summary-action-message" role="status" hidden={!message}>{message}</p>
         <div className="button-row">
           <button className="secondary" onClick={onOpenOutput}>{tr("button.open_output")}</button>
           <button className="secondary" onClick={onOpenFolder}>{tr("button.open_folder")}</button>
@@ -1288,28 +1270,26 @@ type InputSectionProps = {
   form: FormState;
   runStatus: RunStatus;
   inputsDragActive: boolean;
+  dropZoneRef: React.RefObject<HTMLDivElement>;
   tr: (key: I18nKey, params?: Record<string, string | number>) => string;
   onFormChange: React.Dispatch<React.SetStateAction<FormState>>;
+  onOutputPathChange: (path: string) => void;
   onPickInputFiles: () => void;
   onPickInputFolder: () => void;
   onPickOutputFile: () => void;
-  onDragOver: (e: React.DragEvent<HTMLDivElement>) => void;
-  onDragLeave: (e: React.DragEvent<HTMLDivElement>) => void;
-  onDrop: (e: React.DragEvent<HTMLDivElement>) => void;
 };
 
 const InputSection = React.memo(function InputSection({
   form,
   runStatus,
   inputsDragActive,
+  dropZoneRef,
   tr,
   onFormChange,
+  onOutputPathChange,
   onPickInputFiles,
   onPickInputFolder,
   onPickOutputFile,
-  onDragOver,
-  onDragLeave,
-  onDrop,
 }: InputSectionProps) {
   return (
     <section className="card">
@@ -1326,11 +1306,10 @@ const InputSection = React.memo(function InputSection({
         <span>{tr("field.inputs")}</span>
         <div
           className={`drop-zone ${inputsDragActive ? "drop-zone-active" : ""}`}
-          onDragOver={onDragOver}
-          onDragLeave={onDragLeave}
-          onDrop={onDrop}
+          ref={dropZoneRef}
         >
           <textarea
+            dir="ltr"
             value={form.inputsText}
             onChange={(e) => onFormChange((f) => ({ ...f, inputsText: e.target.value }))}
             rows={8}
@@ -1342,8 +1321,9 @@ const InputSection = React.memo(function InputSection({
       <label className="field">
         <span>{tr("field.output")}</span>
         <input
+          dir="ltr"
           value={form.outputPath}
-          onChange={(e) => onFormChange((f) => ({ ...f, outputPath: e.target.value }))}
+          onChange={(e) => onOutputPathChange(e.target.value)}
           placeholder={tr("placeholder.output")}
         />
       </label>
@@ -1573,7 +1553,7 @@ const OutputSection = React.memo(function OutputSection({
             <section className="output-focus-section output-focus-target-shell">
               <div className="output-focus-section-label">{tr("field.output")}</div>
               <div className="output-focus-target">
-                <code className="output-focus-path">{form.outputPath || "-"}</code>
+                <code className="output-focus-path" dir="ltr">{form.outputPath || "-"}</code>
                 <p className="output-focus-target-note">{tr("running.locked_hint")}</p>
               </div>
             </section>
@@ -1777,6 +1757,7 @@ const FuzzyClusterPanel = React.memo(function FuzzyClusterPanel({
       <div className="button-row">
         <textarea
           className="path-input fuzzy-inputs-area"
+          dir="ltr"
           value={inputs}
           onChange={(e) => onInputsChange(e.target.value)}
           placeholder={tr("fuzzy.inputs_placeholder")}
@@ -1910,10 +1891,13 @@ const SetOpPanel = React.memo(function SetOpPanel({
     <>
       <div className="setop-sides">
         <div className="setop-side">
-          <span className="setop-side-label">{tr("setop.left_label")}</span>
+          <label className="setop-side-label" htmlFor="setop-left-inputs">{tr("setop.left_label")}</label>
           <div className="button-row">
-            <input
+            <textarea
+              id="setop-left-inputs"
               className="path-input"
+              dir="ltr"
+              rows={3}
               value={leftInputs}
               onChange={(e) => onLeftChange(e.target.value)}
               placeholder={tr("setop.inputs_placeholder")}
@@ -1925,10 +1909,13 @@ const SetOpPanel = React.memo(function SetOpPanel({
           </div>
         </div>
         <div className="setop-side">
-          <span className="setop-side-label">{tr("setop.right_label")}</span>
+          <label className="setop-side-label" htmlFor="setop-right-inputs">{tr("setop.right_label")}</label>
           <div className="button-row">
-            <input
+            <textarea
+              id="setop-right-inputs"
               className="path-input"
+              dir="ltr"
+              rows={3}
               value={rightInputs}
               onChange={(e) => onRightChange(e.target.value)}
               placeholder={tr("setop.inputs_placeholder")}
@@ -1942,8 +1929,9 @@ const SetOpPanel = React.memo(function SetOpPanel({
       </div>
 
       <div className="button-row" style={{ marginTop: 8 }}>
-        <label className="setop-op-label">{tr("setop.op_label")}</label>
+        <label className="setop-op-label" htmlFor="setop-operation">{tr("setop.op_label")}</label>
         <select
+          id="setop-operation"
           className="setop-op-select"
           value={op}
           onChange={(e) => onOpChange(e.target.value as SetOpKind)}
@@ -1961,6 +1949,8 @@ const SetOpPanel = React.memo(function SetOpPanel({
           value={outputPath}
           onChange={(e) => onOutputChange(e.target.value)}
           placeholder={tr("setop.output_label")}
+          aria-label={tr("setop.output_label")}
+          dir="ltr"
           disabled={busy}
         />
         <button className="secondary" type="button" onClick={onPickOutput} disabled={busy}>
@@ -2227,13 +2217,16 @@ function App() {
   const [form, setForm] = React.useState<FormState>(DEFAULT_FORM);
   const [appInfo, setAppInfo] = React.useState<AppInfo | null>(null);
   const [jobState, dispatch] = React.useReducer(jobReducer, INITIAL_JOB_STATE);
+  const [reportMessage, setReportMessage] = React.useState("");
   const [inputsDragActive, setInputsDragActive] = React.useState(false);
+  const [workPending, setWorkPending] = React.useState(false);
   const [updateStatus, setUpdateStatus] = React.useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] = React.useState<AvailableUpdate | null>(null);
   const [updateDownloadPct, setUpdateDownloadPct] = React.useState<number | null>(null);
   const [updaterInstallReady, setUpdaterInstallReady] = React.useState(false);
 
   const [checkerPath, setCheckerPath] = React.useState<string>("");
+  const [loadedCheckerPath, setLoadedCheckerPath] = React.useState<string | null>(null);
   const [checkerStatus, setCheckerStatus] = React.useState<"idle" | "loading" | "ready" | "error">("idle");
   const [checkerWordCount, setCheckerWordCount] = React.useState<number>(0);
   const [checkerWord, setCheckerWord] = React.useState<string>("");
@@ -2263,12 +2256,22 @@ function App() {
 
   const [bannerDismissed, setBannerDismissed] = React.useState(false);
 
-  const pollingRef = React.useRef(false);
+  const pollingRef = React.useRef<Promise<void> | null>(null);
+  const pollingErrorRef = React.useRef(false);
+  const startPendingRef = React.useRef(false);
+  const workPendingRef = React.useRef(false);
+  const outputPathRevision = React.useRef(0);
+  const checkerRevision = React.useRef(0);
+  const updateHandleRef = React.useRef<Update | null>(null);
+  const updateCheckingRef = React.useRef(false);
+  const updateTransitionRef = React.useRef(false);
   const updateAutoCheckedRef = React.useRef(false);
+  const dropZoneRef = React.useRef<HTMLDivElement>(null);
   const workspaceMainRef = React.useRef<HTMLDivElement | null>(null);
 
   // Destructure for convenience in derived values and callbacks.
-  const { runStatus, activeJobId, progress, message, lastSummary } = jobState;
+  const { runStatus, jobId, progress, message, lastSummary } = jobState;
+  const activeJobId = runStatus === "running" ? jobId : null;
 
   const parsedInputs = React.useMemo(() => parseInputs(form.inputsText), [form.inputsText]);
   const validationErrors = React.useMemo(() => validateForm(form, tr), [form, tr]);
@@ -2297,9 +2300,35 @@ function App() {
   }, [lastSummary]);
   const summaryTopStages = React.useMemo(() => summaryStageRows.slice(0, 3), [summaryStageRows]);
 
-  const canRun = runStatus !== "running" && validationErrors.length === 0;
+  const workUnavailable = workPending || runStatus === "running" || updateStatus === "downloading";
+  const canRun = !workUnavailable && validationErrors.length === 0;
   const canCancel = runStatus === "running" && activeJobId !== null;
   const isFocusMode = runStatus === "running";
+
+  const beginWork = React.useCallback(() => {
+    if (workPendingRef.current || updateTransitionRef.current || runStatus === "running") return false;
+    workPendingRef.current = true;
+    setWorkPending(true);
+    return true;
+  }, [runStatus]);
+
+  const finishWork = React.useCallback(() => {
+    workPendingRef.current = false;
+    setWorkPending(false);
+  }, []);
+
+  const changeOutputPath = React.useCallback((outputPath: string) => {
+    outputPathRevision.current += 1;
+    setForm((prev) => ({ ...prev, outputPath }));
+  }, []);
+
+  const loadDefaultOutputPath = React.useCallback(() => {
+    const revision = outputPathRevision.current;
+    void resolveDefaultOutputPath().then((path) => {
+      if (!path || outputPathRevision.current !== revision) return;
+      setForm((prev) => (prev.outputPath ? prev : { ...prev, outputPath: path }));
+    }).catch(() => null);
+  }, []);
 
   const buildSummaryReport = React.useCallback(
     (summary: RunSummary): string => {
@@ -2357,10 +2386,14 @@ function App() {
 
   const syncRuntimeState = React.useCallback(async () => {
     const state = await invoke<RuntimeState>("get_runtime_state");
-    dispatch({ type: "sync_runtime", isRunning: state.isRunning, activeJobId: state.activeJobId ?? null });
+    if (!startPendingRef.current && state.isRunning && state.activeJobId !== null) {
+      dispatch({ type: "sync_runtime", activeJobId: state.activeJobId });
+    }
   }, [dispatch]);
 
   React.useEffect(() => {
+    document.documentElement.lang = locale;
+    document.documentElement.dir = locale === "ar" || locale === "ur" ? "rtl" : "ltr";
     try {
       window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
     } catch {
@@ -2368,32 +2401,23 @@ function App() {
     }
   }, [locale]);
 
-  // pollEvents only depends on dispatch (stable) — not on tr or appendMessage.
-  // This means the 300ms polling interval is set once on mount and never restarted.
-  const pollEvents = React.useCallback(async () => {
-    if (pollingRef.current) {
-      return;
-    }
-    pollingRef.current = true;
-    try {
-      const batch = await invoke<EmittedEvent[]>("next_events", NEXT_EVENTS_REQ);
-      if (batch.length === 0) {
-        return;
-      }
+  const pollEvents = React.useCallback(() => {
+    if (pollingRef.current || startPendingRef.current) return;
 
-      for (const ev of batch) {
+    const dispatchEvent = (ev: EmittedEvent) => {
+      const jobId = ev.payload.job_id;
+      if (typeof jobId !== "number" || !Number.isSafeInteger(jobId) || jobId <= 0) return;
         switch (ev.topic) {
           case "job://started": {
-            const id = Number(ev.payload.job_id ?? 0);
             dispatch({
               type: "event_job_started",
-              jobId: Number.isFinite(id) && id > 0 ? id : null,
+              jobId,
               message: t(localeRef.current, "message.job_started"),
             });
             break;
           }
           case "job://stage": {
-            dispatch({ type: "event_stage", stage: String(ev.payload.stage ?? "-") });
+            dispatch({ type: "event_stage", jobId, stage: String(ev.payload.stage ?? "-") });
             break;
           }
           case "job://progress": {
@@ -2415,16 +2439,18 @@ function App() {
             if (p.elapsed_ms != null) snapshot.elapsedMs = Number(p.elapsed_ms);
             snapshot.etaMs =
               p.eta_ms === null || p.eta_ms === undefined ? null : Number(p.eta_ms);
-            dispatch({ type: "event_progress", snapshot });
+            dispatch({ type: "event_progress", jobId, snapshot });
             break;
           }
           case "job://done": {
-            dispatch({ type: "event_done", message: t(localeRef.current, "message.done") });
+            dispatch({ type: "event_finished", jobId, runStatus: "done", message: t(localeRef.current, "message.done") });
             break;
           }
           case "job://error": {
             dispatch({
-              type: "event_error",
+              type: "event_finished",
+              jobId,
+              runStatus: "error",
               message: t(localeRef.current, "message.error", {
                 detail: String(ev.payload.message ?? t(localeRef.current, "fallback.unknown_error")),
               }),
@@ -2432,7 +2458,7 @@ function App() {
             break;
           }
           case "job://canceled": {
-            dispatch({ type: "event_canceled", message: t(localeRef.current, "message.canceled") });
+            dispatch({ type: "event_finished", jobId, runStatus: "canceled", message: t(localeRef.current, "message.canceled") });
             break;
           }
           case "job://summary": {
@@ -2441,41 +2467,45 @@ function App() {
               break;
             }
             const parsed = parseRunSummary(raw as Record<string, unknown>);
-            if (!parsed) {
+            if (!parsed || parsed.jobId !== jobId) {
               break;
             }
             dispatch({
               type: "event_summary",
+              jobId,
               summary: parsed,
-              message: t(localeRef.current, "message.summary_ready"),
             });
             break;
           }
           default:
             break;
         }
+    };
+
+    pollingRef.current = (async () => {
+      let batch: EmittedEvent[];
+      do {
+        batch = await invoke<EmittedEvent[]>("next_events", NEXT_EVENTS_REQ);
+        pollingErrorRef.current = false;
+        batch.forEach(dispatchEvent);
+      } while (batch.length === NEXT_EVENTS_REQ.req.maxEvents && !startPendingRef.current);
+    })().catch((error: unknown) => {
+      if (!pollingErrorRef.current) {
+        console.error("Unable to receive job events", commandErrorMessage(error));
+        pollingErrorRef.current = true;
       }
-    } finally {
-      pollingRef.current = false;
-    }
+    }).finally(() => {
+      pollingRef.current = null;
+    });
   }, [dispatch]);
 
   React.useEffect(() => {
     void invoke<AppInfo>("get_app_info").then(setAppInfo).catch(() => null);
     void syncRuntimeState().catch(() => null);
-    void resolveDefaultOutputPath()
-      .then((path) => {
-        if (!path) {
-          return;
-        }
-        setForm((prev) => (prev.outputPath.trim().length > 0 ? prev : { ...prev, outputPath: path }));
-      })
-      .catch(() => null);
-    const timer = window.setInterval(() => {
-      void pollEvents();
-    }, 300);
+    loadDefaultOutputPath();
+    const timer = window.setInterval(pollEvents, 300);
     return () => window.clearInterval(timer);
-  }, [pollEvents, syncRuntimeState]);
+  }, [loadDefaultOutputPath, pollEvents, syncRuntimeState]);
 
   // ── Event handlers ──────────────────────────────────────────────────────────
 

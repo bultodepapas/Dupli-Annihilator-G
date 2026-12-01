@@ -1,17 +1,17 @@
 use anyhow::anyhow;
 use chrono::{SecondsFormat, Utc};
 use dedupe_core::{
-    is_canceled_error, run_with_control, CancellationToken, Config, DiskAlphabeticalMode,
+    is_canceled_error, run_with_control, CancelCheck, Config, ConfigError, DiskAlphabeticalMode,
     FileStats, Mode, OutputOrdering, ProgressEvent, ProgressSink, Stats,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::{self, Receiver, Sender},
-    Arc, Mutex,
+    atomic::{AtomicU64, AtomicU8, Ordering},
+    Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,10 @@ impl StatsSnapshot {
         let failed_pdfs = stats
             .failed_pdfs
             .iter()
-            .map(|(p, e)| format!("PDF extraction failed: {}: {}", p.display(), e))
+            .map(|(path, err)| {
+                let format = if dedupe_core::epub_reader::is_epub(path) { "EPUB" } else { "PDF" };
+                format!("{format} extraction failed: {}: {err}", path.display())
+            })
             .collect();
         let per_file = stats.per_file.map(|v| {
             v.into_iter()
@@ -151,6 +154,8 @@ pub struct RunSummary {
     pub mode: String,
     pub mode_effective: String,
     pub ordering: String,
+    #[serde(default)]
+    pub ordering_effective: String,
     pub disk_alphabetical_mode: Option<String>,
     pub disk_buckets: Option<usize>,
     pub disk_run_bytes: Option<usize>,
@@ -161,6 +166,8 @@ pub struct RunSummary {
     pub output_separator_raw: String,
     pub output_separator_preview: String,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub core_pipeline_ms: Option<u128>,
     pub avg_throughput_tps: u64,
     pub peak_throughput_tps: Option<u64>,
     pub stage_durations_ms: Option<BTreeMap<String, u128>>,
@@ -175,6 +182,8 @@ pub struct RunSummary {
     pub auto_decision_reason: Option<String>,
     pub warnings: Vec<String>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub error_category: Option<String>,
     /// Per-file breakdown, or `null` when `Config::per_file_stats` is `false`
     /// or in Disk mode.
     pub per_file: Option<Vec<FileStatsSnapshot>>,
@@ -220,6 +229,8 @@ pub enum JobEvent {
     Error {
         job_id: JobId,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
     },
     Canceled {
         job_id: JobId,
@@ -251,16 +262,74 @@ impl JobEvent {
 #[derive(Debug)]
 struct ActiveJob {
     id: JobId,
-    cancel: CancellationToken,
-    done: Arc<AtomicBool>,
+    cancel: JobCancellation,
+}
+
+#[derive(Debug, Clone, Default)]
+struct JobCancellation(Arc<AtomicU8>);
+
+impl JobCancellation {
+    const RUNNING: u8 = 0;
+    const CANCELED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    fn request(&self) -> bool {
+        !matches!(
+            self.0.compare_exchange(Self::RUNNING, Self::CANCELED, Ordering::AcqRel, Ordering::Acquire),
+            Err(Self::COMMITTING)
+        )
+    }
+}
+
+impl CancelCheck for JobCancellation {
+    fn is_canceled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELED
+    }
+
+    fn begin_commit(&self) -> bool {
+        self.0.compare_exchange(Self::RUNNING, Self::COMMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+#[derive(Debug, Default)]
+struct EventQueue {
+    pending: Mutex<VecDeque<JobEvent>>,
+    ready: Condvar,
+}
+
+impl EventQueue {
+    const MAX_UNCOALESCED_PROGRESS: usize = 32;
+
+    fn push(&self, event: JobEvent) {
+        let mut pending = self.pending.lock().expect("event queue lock poisoned");
+        // A slow reader needs the latest snapshot without losing ordered stage or terminal events.
+        if pending.len() >= Self::MAX_UNCOALESCED_PROGRESS {
+            if let (Some(JobEvent::Progress { job_id: previous, .. }), JobEvent::Progress { job_id, .. }) =
+                (pending.back_mut(), &event)
+            {
+                if previous == job_id {
+                    pending.pop_back();
+                }
+            }
+        }
+        pending.push_back(event);
+        self.ready.notify_one();
+    }
+
+    fn pop(&self, timeout: Duration) -> Option<JobEvent> {
+        let mut pending = self.pending.lock().ok()?;
+        if pending.is_empty() && !timeout.is_zero() {
+            (pending, _) = self.ready.wait_timeout_while(pending, timeout, VecDeque::is_empty).ok()?;
+        }
+        pending.pop_front()
+    }
 }
 
 #[derive(Debug)]
 struct Inner {
     next_id: AtomicU64,
     active: Mutex<Option<ActiveJob>>,
-    tx: Sender<JobEvent>,
-    rx: Mutex<Receiver<JobEvent>>,
+    events: Arc<EventQueue>,
 }
 
 #[derive(Debug, Clone)]
@@ -276,155 +345,74 @@ impl Default for JobManager {
 
 impl JobManager {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
         Self {
             inner: Arc::new(Inner {
                 next_id: AtomicU64::new(0),
                 active: Mutex::new(None),
-                tx,
-                rx: Mutex::new(rx),
+                events: Arc::new(EventQueue::default()),
             }),
         }
     }
 
     pub fn start_job(&self, config: Config) -> anyhow::Result<JobId> {
+        self.start_with(config, run_with_control)
+    }
+
+    fn start_with(
+        &self,
+        config: Config,
+        run: impl FnOnce(&Config, Arc<BridgeSink>, JobCancellation) -> anyhow::Result<Stats> + Send + 'static,
+    ) -> anyhow::Result<JobId> {
         let mut active = self
             .inner
             .active
             .lock()
             .map_err(|_| anyhow!("active job lock poisoned"))?;
-        Self::prune_finished_locked(&mut active);
         if active.is_some() {
             return Err(JobError::Busy.into());
         }
 
         let job_id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let cancel = CancellationToken::new();
-        let done = Arc::new(AtomicBool::new(false));
+        let cancel = JobCancellation::default();
         *active = Some(ActiveJob {
             id: job_id,
             cancel: cancel.clone(),
-            done: Arc::clone(&done),
         });
-        drop(active);
 
-        let tx = self.inner.tx.clone();
         let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _ = tx.send(JobEvent::Started { job_id });
-
-            let started_at = Utc::now();
-            let input_bytes_total = sum_existing_input_bytes(&config);
-            let sink = Arc::new(BridgeSink::new(job_id, tx.clone()));
-            let result = run_with_control(&config, Arc::clone(&sink), cancel.clone());
-            let finished_at = Utc::now();
-            let bridge = sink.finalize_report();
-            let output_bytes = file_len_or_zero(&config.output);
-
-            // Resolve terminal status and build the event payload before
-            // touching shared state, so the critical section stays minimal.
-            let (status, terminal_event, stats_for_summary, error_message, mode_effective) =
-                match result {
-                    Ok(stats) => {
-                        let mode_effective = stats
-                            .mode_effective
-                            .unwrap_or_else(|| fallback_mode_effective(config.mode));
-                        let snap = StatsSnapshot::from_stats(stats);
-                        let event = JobEvent::Done {
-                            job_id,
-                            stats: snap.clone(),
-                        };
-                        (
-                            RunTerminalStatus::Success,
-                            event,
-                            snap,
-                            None,
-                            mode_effective,
-                        )
-                    }
-                    Err(err) => {
-                        let mode_effective = bridge
-                            .snapshot
-                            .mode_effective
-                            .unwrap_or_else(|| fallback_mode_effective(config.mode));
-                        if is_canceled_error(&err) || cancel.is_canceled() {
-                            let snap = bridge.snapshot.to_stats_snapshot();
-                            (
-                                RunTerminalStatus::Canceled,
-                                JobEvent::Canceled { job_id },
-                                snap,
-                                None,
-                                mode_effective,
-                            )
-                        } else {
-                            let message = format!("{err:#}");
-                            let snap = bridge.snapshot.to_stats_snapshot();
-                            let event = JobEvent::Error {
-                                job_id,
-                                message: message.clone(),
-                            };
-                            (
-                                RunTerminalStatus::Error,
-                                event,
-                                snap,
-                                Some(message),
-                                mode_effective,
-                            )
-                        }
-                    }
-                };
-
-            // Mark the job as done and clear the active slot BEFORE sending
-            // the terminal event.  Consumers that call is_running() immediately
-            // after receiving Done / Canceled / Error will observe the correct
-            // idle state with no race window.
-            done.store(true, Ordering::Release);
-            if let Ok(mut current) = inner.active.lock() {
-                if current.as_ref().map(|job| job.id) == Some(job_id) {
-                    *current = None;
-                }
-            }
-
-            let _ = tx.send(terminal_event);
-
-            let summary = build_run_summary(
-                job_id,
-                status,
-                started_at,
-                finished_at,
-                &config,
-                mode_effective,
-                &bridge,
-                &stats_for_summary,
-                input_bytes_total,
-                output_bytes,
-                error_message,
-            );
-            let _ = tx.send(JobEvent::Summary { job_id, summary });
-        });
-
+        let worker = std::thread::Builder::new()
+            .name(format!("dedupe-job-{job_id}"))
+            .spawn(move || {
+                let (terminal, summary) = run_job(job_id, &config, cancel, &inner.events, run);
+                let mut active = inner.active.lock().unwrap_or_else(|err| err.into_inner());
+                // Terminal events are visible before another job can publish Started.
+                // A reader checking runtime state after either event waits for this lock.
+                inner.events.push(terminal);
+                inner.events.push(JobEvent::Summary { job_id, summary });
+                *active = None;
+            });
+        if let Err(err) = worker {
+            *active = None;
+            return Err(anyhow!(err).context("failed to start job worker"));
+        }
         Ok(job_id)
     }
 
     pub fn cancel_job(&self, job_id: JobId) -> bool {
-        let mut active = match self.inner.active.lock() {
+        let active = match self.inner.active.lock() {
             Ok(lock) => lock,
             Err(_) => return false,
         };
-        Self::prune_finished_locked(&mut active);
-
         if let Some(job) = active.as_ref() {
             if job.id == job_id {
-                job.cancel.cancel();
-                return true;
+                return job.cancel.request();
             }
         }
         false
     }
 
     pub fn active_job_id(&self) -> Option<JobId> {
-        let mut active = self.inner.active.lock().ok()?;
-        Self::prune_finished_locked(&mut active);
+        let active = self.inner.active.lock().ok()?;
         active.as_ref().map(|job| job.id)
     }
 
@@ -433,13 +421,11 @@ impl JobManager {
     }
 
     pub fn try_next_event(&self) -> Option<JobEvent> {
-        let rx = self.inner.rx.lock().ok()?;
-        rx.try_recv().ok()
+        self.inner.events.pop(Duration::ZERO)
     }
 
     pub fn next_event_timeout(&self, timeout: Duration) -> Option<JobEvent> {
-        let rx = self.inner.rx.lock().ok()?;
-        rx.recv_timeout(timeout).ok()
+        self.inner.events.pop(timeout)
     }
 
     pub fn drain_events(&self) -> Vec<JobEvent> {
@@ -450,15 +436,6 @@ impl JobManager {
         out
     }
 
-    fn prune_finished_locked(active: &mut Option<ActiveJob>) {
-        if active
-            .as_ref()
-            .map(|job| job.done.load(Ordering::Acquire))
-            .unwrap_or(false)
-        {
-            *active = None;
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone)]
